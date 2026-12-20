@@ -4340,6 +4340,21 @@ static void MotionEnded(id self,SEL _cmd,UIEventSubtype motion,UIEvent *event){
     if(motion==UIEventSubtypeMotionShake&&TriggerType()==2)[LCUCManager.shared openSettings];
 }
 
+// 桌宠首帧安装重试：不要用 __weak 引用正在调度的 block 再传回 dispatch_after，
+// block 被 dispatch_after 拷贝后 weak 引用会变 nil，libdispatch 收到 NULL block 直接 trap。
+// 用普通递归函数调度，不产生 block 自引用/循环引用，也不可能传入空 block。
+static void LCUCScheduleFloatRetry(NSInteger attempt);
+static void LCUCRetryFloatInstall(NSInteger attempt){
+    if(LCUCManager.shared.floatBtn||TriggerType()!=3||attempt>30)return;
+    @try{[LCUCManager.shared installGesture:NO];}@catch(NSException *e){}
+    if(!LCUCManager.shared.floatBtn)LCUCScheduleFloatRetry(attempt+1);
+}
+static void LCUCScheduleFloatRetry(NSInteger attempt){
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        LCUCRetryFloatInstall(attempt);
+    });
+}
+
 __attribute__((constructor)) static void LCUCInit(void){
     LCUCMigratePluginFiles(); // 旧散落文件收纳进 Documents/LCUpdateChecker/（guest 内部跳过）
     if(LCUCIsGuestProcess()){
@@ -4396,19 +4411,7 @@ __attribute__((constructor)) static void LCUCInit(void){
         EnsureNotificationDelegate(); // 前台横幅；角标等 LoadCache 后同步，避免先清零
         @try{[LCUCManager.shared installGesture:NO];}@catch(NSException *e){}
         if(!gSafeMode)[LCUCManager.shared startPetClaimTimer]; // 安全模式停认领判定，先保证 LC 能打开
-        if(TriggerType()==3&&!LCUCManager.shared.floatBtn){
-            __block int _try=0;
-            __block void (^_retry)(void);
-            __weak void (^_weakRetry)(void);
-            _retry=^{
-                if(LCUCManager.shared.floatBtn||TriggerType()!=3||++_try>30)return;
-                @try{[LCUCManager.shared installGesture:NO];}@catch(NSException *e){}
-                if(!LCUCManager.shared.floatBtn)
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),_weakRetry);
-            };
-            _weakRetry=_retry;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),_retry);
-        }
+        if(TriggerType()==3&&!LCUCManager.shared.floatBtn)LCUCScheduleFloatRetry(1);
         DiagReset(); // 旧诊断日志不保留：每次启动清空，只记本次
         if(gSafeMode)
             LCUC_LOG(@"SAFE MODE: previous launch did not finish init, auto-check/hooks disabled, manual check still available");
