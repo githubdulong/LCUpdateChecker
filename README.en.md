@@ -63,7 +63,7 @@ The tweak also checks its own updates: it looks at the latest GitHub Release of 
 ### Triggers and Desktop Pet
 
 - **Desktop pet by default**: the desktop pet is the default trigger; tap the pet to open Settings. Drag it to the middle of the screen and it stays there; near a side edge it docks after the configured delay, peeks out at the configured interval, and a tap or drag restores it.
-- **Exactly one pet**: the pet shows on the LiveContainer home screen and inside other apps, and always as a single pet — never duplicated.
+- **Pet follows the current page**: the pet appears in whichever app you open and disappears from the previous page immediately — always exactly one; it returns on the LiveContainer home screen.
 - **Pet appearance**: the default is a program-drawn animated Doraemon; you can also use a custom image or download animated pets. See [Desktop Pet Parameters](#8-desktop-pet-parameters).
 - **Five download sources**: “Download Themes” offers Codex Pets, Whale-chan, Hash Sage, Clawd Official, and Muse. Each source lists everything; download only the one you pick — tap the Download badge to download directly, or tap the card to preview first. Downloaded pets play as native animation, with no cache limit.
 - **Downloaded library**: downloaded pets appear on the Pet Appearance page grouped by Codex Pets / Whale-chan / Hash Sage / Clawd Themes / Muse Animations / Custom in expandable cards; tap to enable, swipe left or long-press to delete, and “Clear Downloaded” asks for confirmation before removing everything.

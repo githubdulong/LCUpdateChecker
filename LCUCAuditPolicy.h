@@ -97,20 +97,57 @@ static inline BOOL LCUCIsAppIgnoredIn(NSDictionary *candidates, NSString *bid) {
     return [e[@"ignored"] isKindOfClass:NSNumber.class] && [e[@"ignored"] boolValue];
 }
 
-// ---- 多 guest 宠物认领决策 ----
+// ---- 多 guest 宠物认领决策：永远跟随当前前台页面 ----
+// 认领记录 {pid, at=心跳, activeAt=该进程最近一次 DidBecomeActive}。
+// 最新激活者胜：切到第二个 App 时新前台 activeAt 更新，立即接管不等旧心跳过期；
+// 旧 guest ResignActive 立即隐藏+释放。心跳过期（被杀/挂起）同样可接管。
 typedef NS_ENUM(NSInteger, LCUCPetClaimDecision) {
-    LCUCPetClaimWrite = 0,   // 写/续自己的认领并显示
-    LCUCPetClaimHideOther,   // 他人新鲜认领：隐藏、停写
-    LCUCPetClaimRelease,     // 设置打开/不可见/非宠物触发：释放自己认领、不写
+    LCUCPetClaimWrite = 0,   // 写/续自己的认领并显示（接管或续期）
+    LCUCPetClaimHideOther,   // 他人更新激活且心跳新鲜：隐藏、停写
+    LCUCPetClaimRelease,     // 设置打开/无宠物/非宠物触发：释放自己认领、不写
+    LCUCPetClaimHideSelf,    // 本进程非 Active：立即隐藏并释放自己认领
 };
-static inline LCUCPetClaimDecision LCUCPetClaimDecisionForState(
-    BOOL triggerPet, BOOL settingsOpen, BOOL floatVisible,
-    NSInteger claimId, NSTimeInterval claimAt, NSInteger myPid, NSTimeInterval now) {
-    if (!triggerPet || settingsOpen || !floatVisible) return LCUCPetClaimRelease;
-    BOOL otherFresh = claimId > 0 && claimId != myPid && claimAt > 0 &&
-                      now >= claimAt && now - claimAt < 2.5;
-    if (otherFresh) return LCUCPetClaimHideOther;
-    return LCUCPetClaimWrite; // 无认领/自己/过期接管
+static inline LCUCPetClaimDecision LCUCPetFollowDecision(
+    BOOL triggerPet, BOOL settingsOpen, BOOL hasFloat, BOOL appActive,
+    NSInteger claimId, NSTimeInterval claimAt, NSTimeInterval claimActiveAt,
+    NSInteger myPid, NSTimeInterval myActiveAt, NSTimeInterval now) {
+    if (!triggerPet || settingsOpen || !hasFloat) return LCUCPetClaimRelease;
+    if (!appActive) return LCUCPetClaimHideSelf;
+    BOOL other = claimId > 0 && claimId != myPid;
+    if (other) {
+        BOOL fresh = claimAt > 0 && now >= claimAt && now - claimAt < 2.5;
+        if (!fresh) return LCUCPetClaimWrite; // 被杀/挂起心跳过期：接管
+        if (claimActiveAt > myActiveAt) return LCUCPetClaimHideOther; // 对方更新激活
+        if (claimActiveAt == myActiveAt && claimId > myPid)
+            return LCUCPetClaimHideOther; // 同毫秒激活 pid 大者胜，防来回抢
+        return LCUCPetClaimWrite; // 我更新激活（含旧版无 activeAt）：立即接管
+    }
+    return LCUCPetClaimWrite; // 无认领/自己续期
+}
+// ---- 前台 owner 判定（0.9.19）----
+// LC 多任务所有 guest scene 恒 foreground=YES，切换只改 host 视图层级，
+// DidBecomeActive/ResignActive 不触发。host 判定最前 Decorated 窗口写 owner，
+// guest/host 按 owner 显示。owner 不新鲜=未知，回退旧认领/自然遮挡，绝不全藏。
+typedef NS_ENUM(NSInteger, LCUCPetFrontDecision) {
+    LCUCPetFrontUnknown = 0, // 无新鲜 owner：回退
+    LCUCPetFrontShow = 1,
+    LCUCPetFrontHide = 2,
+};
+static inline LCUCPetFrontDecision LCUCPetFrontDecisionFor(
+    NSInteger ownerPid, NSTimeInterval ownerAt, NSInteger myPid,
+    BOOL ownerIsMeByUUID, NSTimeInterval now) {
+    if (ownerAt <= 0 || now < ownerAt || now - ownerAt >= 2.0)
+        return LCUCPetFrontUnknown;
+    if (ownerIsMeByUUID) return LCUCPetFrontShow;
+    if (ownerPid > 0 && ownerPid == myPid) return LCUCPetFrontShow;
+    return LCUCPetFrontHide;
+}
+// host 主页：有新鲜 guest 认领就藏自己那只，认领释放/过期立即恢复。
+static inline BOOL LCUCPetHostShouldHide(BOOL triggerPet, NSInteger claimId,
+                                         NSTimeInterval claimAt, NSInteger myPid,
+                                         NSTimeInterval now) {
+    return triggerPet && claimId > 0 && claimId != myPid && claimAt > 0 &&
+           now >= claimAt && now - claimAt < 2.5;
 }
 
 // ---- 同版本 downloadURL 优先的条目替换 ----

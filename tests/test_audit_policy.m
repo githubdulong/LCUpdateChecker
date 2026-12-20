@@ -57,19 +57,107 @@ int main(void){@autoreleasepool{
  CHECK(!LCUCIsAppIgnoredIn(cands,@"com.y"),"handled not app ignored");
  CHECK(!LCUCIsAppIgnoredIn(cands,nil),"app ignored nil bid");
 
- // 多 guest 认领
- CHECK(LCUCPetClaimDecisionForState(YES,NO,YES,222,1000,111,1001)==LCUCPetClaimHideOther,
-       "other fresh claim hides and stops writing");
- CHECK(LCUCPetClaimDecisionForState(YES,NO,YES,222,1000,111,1003)==LCUCPetClaimWrite,
-       "expired claim takeover");
- CHECK(LCUCPetClaimDecisionForState(YES,NO,YES,111,1000,111,1001)==LCUCPetClaimWrite,
-       "own claim renews");
- CHECK(LCUCPetClaimDecisionForState(YES,YES,YES,0,0,111,1001)==LCUCPetClaimRelease,
-       "settings open releases claim");
- CHECK(LCUCPetClaimDecisionForState(YES,NO,NO,0,0,111,1001)==LCUCPetClaimRelease,
-       "invisible float releases claim");
- CHECK(LCUCPetClaimDecisionForState(NO,NO,YES,0,0,111,1001)==LCUCPetClaimRelease,
-       "non-pet trigger releases claim");
+ // 桌宠跟随当前页面：最新激活者胜，旧页立即消失
+ // 打开第一个：无认领 -> 写并显示
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,0,0,0,111,1000,1000)==LCUCPetClaimWrite,
+       "follow first app claims");
+ // 打开第二个（activeAt 更新），第一个心跳还新鲜 -> 立即接管不等过期
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,111,1000,1000,222,1001,1001)==LCUCPetClaimWrite,
+       "follow second app takeover immediately despite fresh heartbeat");
+ // 第一个还在 tick（activeAt 旧）-> 隐藏停写
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,222,1001,1001,111,1000,1001)==LCUCPetClaimHideOther,
+       "follow old app hides after takeover");
+ // 打开第三个同理接管，第二个隐藏
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,222,1002,1001,333,1002,1002)==LCUCPetClaimWrite,
+       "follow third app takeover");
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,333,1002,1002,222,1001,1002)==LCUCPetClaimHideOther,
+       "follow second hides when third opens");
+ // 快速切回第一个：重新激活 activeAt 最新 -> 再次接管
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,333,1003,1002,111,1003,1003)==LCUCPetClaimWrite,
+       "follow switch back retakes");
+ // 自己续期
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,111,1003,1003,111,1003,1004)==LCUCPetClaimWrite,
+       "follow own claim renews");
+ // 非 Active 立即隐藏+释放（Resign/后台）
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,NO,111,1003,1003,111,1003,1003)==LCUCPetClaimHideSelf,
+       "follow resign hides self");
+ // 被杀/挂起心跳过期：即使对方 activeAt 更新也可接管
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,222,1000,1005,111,1001,1003)==LCUCPetClaimWrite,
+       "follow expired heartbeat takeover");
+ // 旧版认领无 activeAt：新前台立即接管
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,222,1001,0,111,1001,1001)==LCUCPetClaimWrite,
+       "follow legacy claim takeover");
+ // 同毫秒激活 pid 大者胜防抢
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,222,1001,1001,111,1001,1001)==LCUCPetClaimHideOther,
+       "follow same-ms larger pid wins");
+ CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,111,1001,1001,222,1001,1001)==LCUCPetClaimWrite,
+       "follow same-ms larger pid writes");
+ // 设置打开/非宠物/无宠物释放
+ CHECK(LCUCPetFollowDecision(YES,YES,YES,YES,0,0,0,111,1001,1001)==LCUCPetClaimRelease,
+       "follow settings open releases");
+ CHECK(LCUCPetFollowDecision(NO,NO,YES,YES,0,0,0,111,1001,1001)==LCUCPetClaimRelease,
+       "follow non-pet trigger releases");
+ CHECK(LCUCPetFollowDecision(YES,NO,NO,YES,0,0,0,111,1001,1001)==LCUCPetClaimRelease,
+       "follow no float releases");
+ // host 主页：新鲜 guest 认领藏，释放/过期恢复
+ CHECK(LCUCPetHostShouldHide(YES,222,1001,999,1002),"host hides while guest claims");
+ CHECK(!LCUCPetHostShouldHide(YES,0,0,999,1002),"host shows after release");
+ CHECK(!LCUCPetHostShouldHide(YES,222,1000,999,1003),"host shows after claim expiry");
+ CHECK(!LCUCPetHostShouldHide(NO,222,1001,999,1002),"host non-pet never hides by claim");
+
+ // 前台 owner：切换到第二个，第一个藏第二个显；回主页 guest 全藏 host 显
+ CHECK(LCUCPetFrontDecisionFor(222,1000,111,NO,1000.1)==LCUCPetFrontHide,"front other guest hides");
+ CHECK(LCUCPetFrontDecisionFor(222,1000,222,NO,1000.1)==LCUCPetFrontShow,"front current guest shows");
+ CHECK(LCUCPetFrontDecisionFor(999,1000,999,NO,1000.1)==LCUCPetFrontShow,"front home host shows");
+ CHECK(LCUCPetFrontDecisionFor(999,1000,111,NO,1000.1)==LCUCPetFrontHide,"front home guest hides");
+ CHECK(LCUCPetFrontDecisionFor(0,1000,111,YES,1000.1)==LCUCPetFrontShow,"front uuid match shows");
+ CHECK(LCUCPetFrontDecisionFor(222,1000,111,NO,1003)==LCUCPetFrontUnknown,"front stale owner fallback");
+ CHECK(LCUCPetFrontDecisionFor(0,0,111,NO,1000)==LCUCPetFrontUnknown,"front no owner fallback");
+ // 6 guest 轮切 owner 序列：每步恰一只显
+ { NSInteger pids[6]={101,102,103,104,105,106};
+   for(int step=0;step<6;step++){ int vis=0;
+     for(int i=0;i<6;i++) if(LCUCPetFrontDecisionFor(pids[step],2000+step,pids[i],NO,2000+step)==LCUCPetFrontShow) vis++;
+     CHECK(vis==1,"front rotation exactly one visible"); }
+   int vis=0; for(int i=0;i<6;i++) if(LCUCPetFrontDecisionFor(999,2010,pids[i],NO,2010)==LCUCPetFrontShow) vis++;
+   CHECK(vis==0,"front home no guest visible"); }
+
+ // 验收矩阵：6 个 guest 轮切 + 回主页，每次只有当前页一只
+ {
+  NSInteger pids[6]={101,102,103,104,105,106};
+  NSTimeInterval activeAt[6]={0,0,0,0,0,0};
+  NSInteger claimId=0; NSTimeInterval claimAt=0, claimActiveAt=0;
+  // 依次打开 6 个 App：第 k 个激活，其余 Resign；每步全员 tick 判定可见数
+  for(int step=0;step<6;step++){
+   NSTimeInterval t=2000+step;
+   activeAt[step]=t; // 最新激活
+   // 当前页先 tick 接管（DidBecomeActive 立即 tick）
+   LCUCPetClaimDecision d=LCUCPetFollowDecision(YES,NO,YES,YES,claimId,claimAt,claimActiveAt,pids[step],activeAt[step],t);
+   CHECK(d==LCUCPetClaimWrite,"matrix current guest takes over");
+   claimId=pids[step]; claimAt=t; claimActiveAt=activeAt[step];
+   int visible=0;
+   for(int i=0;i<6;i++){
+    BOOL isActive=(i==step);
+    LCUCPetClaimDecision di=LCUCPetFollowDecision(YES,NO,YES,isActive,claimId,claimAt,claimActiveAt,pids[i],activeAt[i],t);
+    if(di==LCUCPetClaimWrite)visible++;
+    if(i!=step)CHECK(di==LCUCPetClaimHideSelf,"matrix non-current guest hidden");
+   }
+   CHECK(visible==1,"matrix exactly one pet among 6 guests");
+   CHECK(LCUCPetHostShouldHide(YES,claimId,claimAt,999,t),"matrix host hidden while guest open");
+  }
+  // 切回 LC 主页：当前 guest Resign 释放，主页恢复，6 guest 全隐藏
+  claimId=0; claimAt=0; claimActiveAt=0;
+  int visible=0;
+  for(int i=0;i<6;i++){
+   LCUCPetClaimDecision di=LCUCPetFollowDecision(YES,NO,YES,NO,claimId,claimAt,claimActiveAt,pids[i],activeAt[i],2010);
+   if(di==LCUCPetClaimWrite)visible++;
+  }
+  CHECK(visible==0,"matrix all guests hidden back home");
+  CHECK(!LCUCPetHostShouldHide(YES,claimId,claimAt,999,2010),"matrix host pet back home");
+  // 快速来回切 1->6->1：每次最新激活接管
+  activeAt[0]=2020;
+  CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,106,2005,2005,101,2020,2020)==LCUCPetClaimWrite,
+        "matrix rapid switch back to first retakes");
+ }
 
  // 同版本 downloadURL 优先
  CHECK(LCUCShouldReplaceUpdate(@"1.0",nil,@"1.0",@"https://x/a.ipa"),"same ver dl wins");

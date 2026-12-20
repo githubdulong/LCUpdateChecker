@@ -26,7 +26,7 @@
 #import "LCUCAuditPolicy.h"
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.17"
+#define LCUC_VERSION @"0.9.19"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -4384,6 +4384,95 @@ static NSArray<UIImage*> *DoraemonFrames(void){
     }
     return first?@[first]:@[];
 }
+
+// ---- 前台 owner（0.9.19 根因修复）----
+// LC 源码实锤：多任务 guest scene settings.foreground 恒 YES（AppSceneViewController/
+// Decorated didUpdateFromSettings），切换只 bringSubviewToFront + minimize 隐藏，
+// guest 不收 DidBecomeActive/ResignActive，靠激活时间认领必然时行时不行。
+// LCFloatingMenu 借鉴：每 guest 场景内 overlay 靠合成遮挡天然只显当前页。
+// 本插件：host 100ms 判定 VirtualWindowsHostView 最前可见 Decorated 窗口
+// （appSceneVC.pid=LiveProcess pid），写专用小文件 + Darwin 通知，guest 即时跟随；
+// host 宠物压到多任务层之下自然遮挡。owner 过期回退旧认领，绝不全藏。
+static NSString *LCUCFrontOwnerPath(void){
+    NSString *docs=LCUCDocuments();
+    return docs?[LCUCPluginRoot(docs) stringByAppendingPathComponent:@"config/pet-front.txt"]:nil;
+}
+static void LCUCFrontOwnerRead(NSInteger *pid,NSString **uuid,NSTimeInterval *at){
+    *pid=0; *uuid=nil; *at=0;
+    NSString *path=LCUCFrontOwnerPath(); if(!path)return;
+    NSString *txt=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSArray *parts=[txt componentsSeparatedByString:@"|"];
+    if(parts.count>=3){ *pid=[parts[0] integerValue]; *uuid=parts[1]; *at=[parts[2] doubleValue]; }
+}
+static void LCUCFrontOwnerWrite(NSInteger pid,NSString *uuid){
+    NSString *path=LCUCFrontOwnerPath(); if(!path)return;
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *txt=[NSString stringWithFormat:@"%ld|%@|%.3f",(long)pid,uuid?:@"",
+                   NSDate.date.timeIntervalSince1970];
+    [txt writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.lcuc.petFrontChanged"),NULL,NULL,true);
+}
+static UIView *LCUCFindVirtualHostView(UIView *root,int depth){
+    if(!root||depth<0)return nil;
+    if([NSStringFromClass(root.class) hasSuffix:@"VirtualWindowsHostView"])return root;
+    for(UIView *v in root.subviews){
+        UIView *found=LCUCFindVirtualHostView(v,depth-1);
+        if(found)return found;
+    }
+    return nil;
+}
+static UIView *LCUCVirtualHostView(void){
+    static __weak UIView *cached;
+    if(cached&&cached.window)return cached;
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes){
+        if(![scene isKindOfClass:UIWindowScene.class])continue;
+        for(UIWindow *w in ((UIWindowScene*)scene).windows){
+            UIView *found=LCUCFindVirtualHostView(w,8);
+            if(found){cached=found;return found;}
+        }
+    }
+    cached=nil; return nil;
+}
+// host 判定最前 guest：VirtualWindowsHostView 子视图最后可见者（LC handleStatusBarTap 同口径）
+static NSDictionary *LCUCFrontGuestInfo(void){
+    UIView *host=LCUCVirtualHostView(); if(!host)return nil;
+    for(UIView *v in host.subviews.reverseObjectEnumerator){
+        if(v.hidden||v.alpha<0.1)continue;
+        id delegate=nil;
+        @try{
+            SEL sel=NSSelectorFromString(@"_viewDelegate");
+            if([v respondsToSelector:sel])
+                delegate=((id(*)(id,SEL))[v methodForSelector:sel])(v,sel);
+        }@catch(NSException *e){}
+        if(!delegate||![NSStringFromClass([delegate class]) containsString:@"DecoratedAppSceneViewController"])continue;
+        id appVC=nil; NSInteger pid=0; NSString *uuid=nil,*bundle=nil;
+        @try{ appVC=[delegate valueForKey:@"appSceneVC"]; }@catch(NSException *e){}
+        @try{ pid=[[appVC valueForKey:@"pid"] integerValue]; }@catch(NSException *e){}
+        @try{ bundle=[appVC valueForKey:@"bundleId"]; }@catch(NSException *e){}
+        @try{ uuid=[delegate valueForKey:@"dataUUID"]; }@catch(NSException *e){}
+        if(!uuid.length){ @try{ uuid=[appVC valueForKey:@"dataUUID"]; }@catch(NSException *e){} }
+        return @{@"pid":@(pid),@"uuid":uuid?:@"",@"bundle":bundle?:@""};
+    }
+    return nil;
+}
+static NSString *LCUCMyGuestUUID(void){
+    @try{
+        SEL sel=NSSelectorFromString(@"lcGuestAppId");
+        if([NSUserDefaults respondsToSelector:sel]){
+            id v=((id(*)(id,SEL))[NSUserDefaults methodForSelector:sel])(NSUserDefaults.class,sel);
+            if([v isKindOfClass:NSString.class])return v;
+        }
+    }@catch(NSException *e){}
+    return nil;
+}
+static void LCUCFrontDarwinCallback(CFNotificationCenterRef c,void *o,CFStringRef n,const void *obj,CFDictionaryRef i){
+    dispatch_async(dispatch_get_main_queue(),^{
+        id mgr=[NSClassFromString(@"LCUCManager") performSelector:@selector(shared)];
+        [mgr performSelector:@selector(petFrontTick)];
+    });
+}
 @interface LCUCManager : NSObject <UIGestureRecognizerDelegate,UIAdaptivePresentationControllerDelegate>
 @property UIButton *floatBtn;
 @property BOOL floatDocked;      // 已靠边隐藏（只留 20% 可见+虚化）
@@ -4402,8 +4491,9 @@ static NSArray<UIImage*> *DoraemonFrames(void){
 @property BOOL floatHoldFired;
 @property NSUInteger floatTouchGeneration;
 @property NSUInteger floatPeekGeneration;
-@property NSTimer *petClaimTimer;
+@property NSTimer *petClaimTimer,*petFrontTimer;
 @property BOOL floatHiddenByClaim;
+@property NSTimeInterval petActiveAt; // 本进程最近一次 DidBecomeActive，跟随接管判定
 @property BOOL settingsOpen;
 @property CGPoint floatTouchStartPoint;
 - (void)installGesture:(BOOL)force;
@@ -4411,6 +4501,9 @@ static NSArray<UIImage*> *DoraemonFrames(void){
 - (void)updatePetVisibility;
 - (void)removePetCompletely;
 - (void)petClaimTick;
+- (void)petFrontTick;
+- (void)petReleaseClaim:(NSString *)reason;
+- (void)petHideForResign:(NSString *)reason;
 - (void)applyFloatParams:(BOOL)redraw;
 - (void)stopFloatAnimations;
 - (void)setPetFrames:(NSArray<UIImage*>*)frames interval:(NSTimeInterval)iv fade:(NSTimeInterval)fd;
@@ -4507,6 +4600,78 @@ static NSDictionary *LCUCFloatPreferences(void){
 // 双宠物去重认领：多任务 guest 与 LC 本体是两个进程，各装一只就会同屏两只。
 // guest 显示自定义宠物并每秒写认领心跳，host 见新鲜认领自动隐藏自己的；
 // guest 关闭/退后台认领过期，host 自动恢复。同屏永远只一只。
+// 释放自己认领（仅当认领还是自己的，防误删新前台刚接管的认领）
+- (void)petReleaseClaim:(NSString *)reason{
+    if([SharedOrUD(@"LCUC.petGuestClaimId") integerValue]==(NSInteger)getpid()){
+        LCUCSharedSetValues(@{@"LCUC.petGuestClaimAt":NSNull.null,@"LCUC.petGuestClaimId":NSNull.null,@"LCUC.petGuestClaimActiveAt":NSNull.null});
+        [UD() removeObjectForKey:@"LCUC.petGuestClaimAt"];
+        [UD() removeObjectForKey:@"LCUC.petGuestClaimId"];
+        [UD() removeObjectForKey:@"LCUC.petGuestClaimActiveAt"]; [UD() synchronize];
+        LCUC_LOG(@"pet claim release pid=%d reason=%@",(int)getpid(),reason?:@"-");
+    }
+}
+// ResignActive/进后台：立即隐藏+释放，宠物只留在当前前台页面，快照/多任务预览不留影
+- (void)petHideForResign:(NSString *)reason{
+    if(TriggerType()==3){
+        self.floatHiddenByClaim=YES; [self updatePetVisibility];
+    }
+    [self stopFloatAnimations];
+    [self petReleaseClaim:reason];
+}
+
+- (void)petOrderBelowMultitask{
+    // host 宠物压到 LC 多任务层之下：guest 全屏自然遮挡，回主页自然露出
+    if(LCUCIsGuestProcess()||!self.floatBtn||!self.floatBtn.superview)return;
+    UIView *host=LCUCVirtualHostView();
+    if(host&&host.superview&&self.floatBtn.superview==host.superview){
+        [host.superview insertSubview:self.floatBtn belowSubview:host];
+    }else if(host&&host.superview&&self.floatBtn.superview!=host.superview){
+        CGRect f=[self.floatBtn.superview convertRect:self.floatBtn.frame toView:host.superview];
+        [host.superview insertSubview:self.floatBtn belowSubview:host];
+        self.floatBtn.frame=f;
+    }
+}
+- (void)petFrontTick{
+    @try{
+        if(TriggerType()!=3||self.settingsOpen)return;
+        NSTimeInterval now=NSDate.date.timeIntervalSince1970;
+        if(!LCUCIsGuestProcess()){
+            if(LCUCAppStateSignal()==2)return; // LC 后台不扫不写
+            NSDictionary *front=LCUCFrontGuestInfo();
+            NSInteger ownerPid=front?[front[@"pid"] integerValue]:(NSInteger)getpid();
+            NSString *ownerUUID=front?front[@"uuid"]:@"host";
+            static NSInteger lastPid=-1; static NSString *lastUUID; static NSTimeInterval lastWrite=0;
+            BOOL changed=ownerPid!=lastPid||![ownerUUID isEqual:lastUUID?:@""];
+            if(changed||now-lastWrite>=0.5){
+                LCUCFrontOwnerWrite(ownerPid,ownerUUID);
+                lastPid=ownerPid; lastUUID=[ownerUUID copy]; lastWrite=now;
+                if(changed)LCUC_LOG(@"pet front owner pid=%ld uuid=%@ bundle=%@ signal=virtual-host-frontmost",
+                    (long)ownerPid,ownerUUID,front?front[@"bundle"]:@"LC-home");
+            }
+            BOOL hide=front!=nil;
+            if(hide!=self.floatHiddenByClaim){
+                self.floatHiddenByClaim=hide; [self updatePetVisibility];
+                if(!hide){self.lastFloatState=nil;[self refreshFloatState];}
+            }
+            [self petOrderBelowMultitask];
+            return;
+        }
+        NSInteger ownerPid; NSString *ownerUUID; NSTimeInterval ownerAt;
+        LCUCFrontOwnerRead(&ownerPid,&ownerUUID,&ownerAt);
+        NSString *myUUID=LCUCMyGuestUUID();
+        BOOL byUUID=myUUID.length&&ownerUUID.length&&[ownerUUID isEqual:myUUID];
+        LCUCPetFrontDecision dec=LCUCPetFrontDecisionFor(ownerPid,ownerAt,(NSInteger)getpid(),byUUID,now);
+        if(dec==LCUCPetFrontUnknown)return; // 回退旧认领/自然遮挡
+        BOOL hide=dec==LCUCPetFrontHide;
+        if(!hide&&!self.floatBtn&&!self.settingsOpen)[self installGesture:NO];
+        if(hide!=self.floatHiddenByClaim){
+            self.floatHiddenByClaim=hide; [self updatePetVisibility];
+            if(!hide){self.lastFloatState=nil;[self refreshFloatState];}
+            LCUC_LOG(@"pet front guest pid=%d show=%d owner=%ld age=%.2fs signal=darwin-or-poll",
+                (int)getpid(),!hide,(long)ownerPid,now-ownerAt);
+        }
+    }@catch(NSException *e){ LCUC_LOG(@"petFrontTick exception: %@",e); }
+}
 - (void)petClaimTick{
     // 崩溃隔离+防重入：tick 在启动期/每 0.5s 跑，任何异常绝不能带崩 LC 本体
     static BOOL ticking=NO;
@@ -4574,60 +4739,67 @@ static NSDictionary *LCUCFloatPreferences(void){
             }
         }
         if(TriggerType()!=3){
-            if([SharedOrUD(@"LCUC.petGuestClaimId") integerValue]==(NSInteger)getpid()){
-                LCUCSharedSetValues(@{@"LCUC.petGuestClaimAt":NSNull.null,@"LCUC.petGuestClaimId":NSNull.null});
-                [UD() removeObjectForKey:@"LCUC.petGuestClaimAt"];
-                [UD() removeObjectForKey:@"LCUC.petGuestClaimId"]; [UD() synchronize];
-            }
+            [self petReleaseClaim:@"trigger-off"];
             if(self.floatBtn)[self removePetCompletely];
             return;
         }
-        if(UIApplication.sharedApplication.applicationState==UIApplicationStateActive){
-            if(!self.floatBtn&&!self.settingsOpen)[self installGesture:NO];
-            // 多 guest 去重：他人新鲜认领 -> 隐藏停写；过期接管前重读防抢；
-            // 写认领前校验 floatBtn 可见/superview/设置未开。
-            for(int attempt=0;attempt<2;attempt++){
-                NSTimeInterval claimAt=[SharedOrUD(@"LCUC.petGuestClaimAt") doubleValue];
-                NSInteger claimId=[SharedOrUD(@"LCUC.petGuestClaimId") integerValue];
-                BOOL visible=self.floatBtn&&!self.floatBtn.hidden&&self.floatBtn.superview;
-                LCUCPetClaimDecision dec=LCUCPetClaimDecisionForState(
-                    TriggerType()==3,self.settingsOpen,visible,claimId,claimAt,(NSInteger)getpid(),now);
-                if(dec==LCUCPetClaimHideOther){
-                    if(!self.floatHiddenByClaim){
-                        self.floatHiddenByClaim=YES; [self updatePetVisibility];
-                        [self stopFloatAnimations];
-                    }
-                    break;
+        {
+            // 前台 owner 新鲜时以它为准（100ms 判定），旧激活认领只作回退
+            NSInteger _op; NSString *_ou; NSTimeInterval _oa;
+            LCUCFrontOwnerRead(&_op,&_ou,&_oa);
+            NSString *_my=LCUCMyGuestUUID();
+            if(LCUCPetFrontDecisionFor(_op,_oa,(NSInteger)getpid(),
+                _my.length&&_ou.length&&[_ou isEqual:_my],
+                NSDate.date.timeIntervalSince1970)!=LCUCPetFrontUnknown){
+                [self petFrontTick]; return;
+            }
+            BOOL appActive=UIApplication.sharedApplication.applicationState==UIApplicationStateActive;
+            if(appActive&&!self.floatBtn&&!self.settingsOpen)[self installGesture:NO];
+            if(appActive&&self.petActiveAt<=0)self.petActiveAt=now; // init 已 Active 兜底
+            NSTimeInterval claimAt=[SharedOrUD(@"LCUC.petGuestClaimAt") doubleValue];
+            NSInteger claimId=[SharedOrUD(@"LCUC.petGuestClaimId") integerValue];
+            NSTimeInterval claimActiveAt=[SharedOrUD(@"LCUC.petGuestClaimActiveAt") doubleValue];
+            BOOL hasFloat=self.floatBtn&&self.floatBtn.superview;
+            LCUCPetClaimDecision dec=LCUCPetFollowDecision(
+                TriggerType()==3,self.settingsOpen,hasFloat,appActive,
+                claimId,claimAt,claimActiveAt,(NSInteger)getpid(),self.petActiveAt,now);
+            if(dec==LCUCPetClaimHideSelf){
+                [self petHideForResign:@"not-active"];
+            }else if(dec==LCUCPetClaimHideOther){
+                if(!self.floatHiddenByClaim){
+                    self.floatHiddenByClaim=YES; [self updatePetVisibility];
+                    [self stopFloatAnimations];
+                    LCUC_LOG(@"pet claim hide pid=%d owner=%ld",(int)getpid(),(long)claimId);
                 }
-                if(dec==LCUCPetClaimRelease){
-                    if(claimId==(NSInteger)getpid()){
-                        LCUCSharedSetValues(@{@"LCUC.petGuestClaimAt":NSNull.null,@"LCUC.petGuestClaimId":NSNull.null});
-                        [UD() removeObjectForKey:@"LCUC.petGuestClaimAt"];
-                        [UD() removeObjectForKey:@"LCUC.petGuestClaimId"]; [UD() synchronize];
-                    }
-                    break;
-                }
-                BOOL takeover=claimId!=0&&claimId!=(NSInteger)getpid();
-                if(takeover&&attempt==0)continue; // 重读确认没被抢先
+            }else if(dec==LCUCPetClaimRelease){
+                [self petReleaseClaim:self.settingsOpen?@"settings-open":@"no-float"];
+            }else{ // Write：续期或立即接管（新前台不等旧心跳过期）
                 if(self.floatHiddenByClaim){
                     self.floatHiddenByClaim=NO; [self updatePetVisibility];
                     self.lastFloatState=nil; [self refreshFloatState];
                 }
-                if(!self.floatBtn||self.floatBtn.hidden||!self.floatBtn.superview||self.settingsOpen)break;
-                LCUCSharedSetValues(@{@"LCUC.petGuestClaimAt":@(now),@"LCUC.petGuestClaimId":@((NSInteger)getpid())});
-                [UD() setDouble:now forKey:@"LCUC.petGuestClaimAt"];
-                [UD() setInteger:(NSInteger)getpid() forKey:@"LCUC.petGuestClaimId"];
-                [UD() synchronize];
-                break;
+                if(self.floatBtn&&!self.floatBtn.hidden&&self.floatBtn.superview&&!self.settingsOpen){
+                    BOOL takeover=claimId>0&&claimId!=(NSInteger)getpid();
+                    LCUCSharedSetValues(@{@"LCUC.petGuestClaimAt":@(now),
+                        @"LCUC.petGuestClaimId":@((NSInteger)getpid()),
+                        @"LCUC.petGuestClaimActiveAt":@(self.petActiveAt)});
+                    [UD() setDouble:now forKey:@"LCUC.petGuestClaimAt"];
+                    [UD() setInteger:(NSInteger)getpid() forKey:@"LCUC.petGuestClaimId"];
+                    [UD() setDouble:self.petActiveAt forKey:@"LCUC.petGuestClaimActiveAt"];
+                    [UD() synchronize];
+                    if(takeover)LCUC_LOG(@"pet claim takeover pid=%d from=%ld",(int)getpid(),(long)claimId);
+                }
             }
         }
         return;
     }
     // host：guest 认领新鲜 -> 隐藏自己那只，保证同屏只一只
     if(!self.settingsOpen)LCUCSyncPetShared(); // 设置内跳过全量同步比对，关设置后恢复
+    [self petFrontTick]; // host 前台判定优先，写 owner 供 guest 跟随
     NSTimeInterval claim=[SharedOrUD(@"LCUC.petGuestClaimAt") doubleValue];
     NSInteger claimId=[SharedOrUD(@"LCUC.petGuestClaimId") integerValue];
-    BOOL guestShowing=TriggerType()==3&&claim>0&&now>=claim&&now-claim<2.5&&claimId!=(NSInteger)getpid();
+    BOOL guestShowing=LCUCFrontGuestInfo()!=nil||
+        LCUCPetHostShouldHide(TriggerType()==3,claimId,claim,(NSInteger)getpid(),now);
     if(guestShowing&&!self.floatHiddenByClaim){
         self.floatHiddenByClaim=YES; [self updatePetVisibility];
     }else if(!guestShowing&&self.floatHiddenByClaim){
@@ -4640,9 +4812,21 @@ static NSDictionary *LCUCFloatPreferences(void){
         [self installGesture:NO];
     if(self.floatBtn&&!self.floatBtn.hidden&&self.floatBtn.superview&&
        self.floatBtn.superview.subviews.lastObject!=self.floatBtn)
-        [self.floatBtn.superview bringSubviewToFront:self.floatBtn]; // guest 全屏盖住时拉回最前
+        [self petOrderBelowMultitask]; // 不再拉到 guest 之上：多任务层自然遮挡
 }
 - (void)startPetClaimTimer{
+    if(!self.petFrontTimer){
+        self.petFrontTimer=[NSTimer timerWithTimeInterval:0.1 repeats:YES
+            block:^(NSTimer *t){ [LCUCManager.shared petFrontTick]; }];
+        [NSRunLoop.mainRunLoop addTimer:self.petFrontTimer forMode:NSRunLoopCommonModes];
+        self.petFrontTimer.tolerance=0.02;
+        static dispatch_once_t once; dispatch_once(&once,^{
+            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,
+                LCUCFrontDarwinCallback,CFSTR("com.lcuc.petFrontChanged"),NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+        });
+        [self petFrontTick];
+    }
     if(self.petClaimTimer)return;
     self.petClaimTimer=[NSTimer timerWithTimeInterval:LCUCIsGuestProcess()?1.0:0.5
         repeats:YES block:^(NSTimer *t){ [LCUCManager.shared petClaimTick]; }];
@@ -5736,23 +5920,25 @@ static void LCUCInitGuest(void){
         // 只在 Active 后调用（见 LCUCInit 策略），后台刷新进程不会走到这里。
         dispatch_async(dispatch_get_main_queue(),^{
             @try{
+                [LCUCManager shared].petActiveAt=NSDate.date.timeIntervalSince1970;
                 if(TriggerType()==3)[LCUCManager.shared installGesture:NO];
                 [LCUCManager.shared startPetClaimTimer];
+                [LCUCManager.shared petClaimTick]; // 首开立即接管，不等 1 秒 timer
                 [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
+                        [LCUCManager shared].petActiveAt=NSDate.date.timeIntervalSince1970; // 最新激活者胜
                         [UD() synchronize];
                         if(TriggerType()==3)[LCUCManager.shared installGesture:NO];
-                        [LCUCManager.shared petClaimTick];
+                        [LCUCManager.shared petClaimTick]; // 立即接管显示，无空窗
                         LCUCGuestScheduleDelayedCheck(30);
                     }];
                 [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification
                     object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
-                        if([SharedOrUD(@"LCUC.petGuestClaimId") integerValue]==(NSInteger)getpid()){
-                            LCUCSharedSetValues(@{@"LCUC.petGuestClaimAt":NSNull.null,@"LCUC.petGuestClaimId":NSNull.null});
-                            [UD() removeObjectForKey:@"LCUC.petGuestClaimAt"];
-                            [UD() removeObjectForKey:@"LCUC.petGuestClaimId"]; [UD() synchronize];
-                        }
-                        [LCUCManager.shared stopFloatAnimations];
+                        [LCUCManager.shared petHideForResign:@"resign-active"]; // 立即消失+释放
+                    }];
+                [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
+                    object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
+                        [LCUCManager.shared petHideForResign:@"enter-background"];
                     }];
                 [NSNotificationCenter.defaultCenter addObserverForName:@"LCUCTriggerChanged"
                     object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
@@ -5901,9 +6087,13 @@ static void LCUCInitHost(void){
             [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCSharedSettingsChanged" object:nil];
             [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCUpdatesChanged" object:nil];
             [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCFloatStateChanged" object:nil];
+            [LCUCManager.shared petClaimTick]; // 回主页立即按认领恢复/隐藏，无空窗
             LCUCBGAbort(@"foreground",NO); // 回前台后台轻量让路，前台全量补检
             // 回前台只过间隔门：未到只读缓存红点，不扫描不联网
             MaybeAutoCheck(LCUC_L(@"回前台"),nil);
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
+            [LCUCManager.shared petHideForResign:@"host-resign"]; // 切去 guest 时主页宠物消失，不双显
         }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
             [[LCUCThemeRuntimeController shared] handleWindowGeometryChanged];
