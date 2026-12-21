@@ -865,6 +865,7 @@ static void AnimFetchCatalog(NSInteger p,void(^done)(NSArray<NSDictionary*>*item
         NSURL *u=[NSURL URLWithString:@"https://raw.githubusercontent.com/githubdulong/mutu-pet-themes/main/catalog.json"];
         NSMutableURLRequest *rq=[NSMutableURLRequest requestWithURL:u];
         rq.timeoutInterval=20;
+        rq.cachePolicy=NSURLRequestReloadIgnoringLocalCacheData; // 刷新必须拉到新 catalog，不吃本地缓存
         [[NSURLSession.sharedSession dataTaskWithRequest:rq completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
             NSMutableArray *out=[NSMutableArray array];
             @try{
@@ -872,7 +873,7 @@ static void AnimFetchCatalog(NSInteger p,void(^done)(NSArray<NSDictionary*>*item
                 id root=(!err&&code==200&&data.length)
                     ?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
                 NSMutableSet *seen=[NSMutableSet set];
-                for(id entry in SafeArray(root)){
+                for(id entry in SafeArray(root).reverseObjectEnumerator){ // 新动画在前、旧版在后（catalog 追加顺序倒序展示）
                     NSDictionary *e=SafeDict(entry); if(!e.count)continue;
                     NSString *aid=SafeString(e[@"id"]);
                     NSString *titleZh=SafeString(e[@"title"]);
@@ -909,7 +910,9 @@ static void AnimFetchCatalog(NSInteger p,void(^done)(NSArray<NSDictionary*>*item
     }
     // 鲸鱼娘动画：拉 clips.js 解析全部 29 段（中文名映射，480档mp4+poster）
     NSURL *u=[NSURL URLWithString:@"https://whale.clawdondesk.com/clips.js"];
-    [[NSURLSession.sharedSession dataTaskWithURL:u completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+    NSMutableURLRequest *wrq=[NSMutableURLRequest requestWithURL:u];
+    wrq.cachePolicy=NSURLRequestReloadIgnoringLocalCacheData; // 刷新绕本地缓存
+    [[NSURLSession.sharedSession dataTaskWithRequest:wrq completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
         NSMutableArray *out=[NSMutableArray array];
         @try{
             NSString *txt=data.length?[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]:nil;

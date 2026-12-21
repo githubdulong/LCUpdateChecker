@@ -8,6 +8,23 @@
 - (void)_refreshDownloadedKeys {}
 @end
 
+
+// 右上角二合一扁平按钮：刷新 | 清理，透明底无自带胶囊，点哪头哪头生效
+static BOOL NavSegmentOK(UIViewController *page) {
+    UIView *custom = page.navigationItem.rightBarButtonItem.customView;
+    if (!custom || [custom isKindOfClass:UISegmentedControl.class]) return NO;
+    if (custom.backgroundColor && ![custom.backgroundColor isEqual:UIColor.clearColor]) return NO;
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
+    for (UIView *sub in custom.subviews)
+        if ([sub isKindOfClass:UIButton.class]) [buttons addObject:(UIButton *)sub];
+    if (buttons.count != 2) return NO;
+    return [[buttons[0] titleForState:UIControlStateNormal] isEqual:LCUC_L(@"刷新")] &&
+        [[buttons[1] titleForState:UIControlStateNormal] isEqual:LCUC_L(@"清理")] &&
+        buttons[0].tag == 0 && buttons[1].tag == 1 &&
+        (!buttons[0].backgroundColor || [buttons[0].backgroundColor isEqual:UIColor.clearColor]) &&
+        (!buttons[1].backgroundColor || [buttons[1].backgroundColor isEqual:UIColor.clearColor]);
+}
+
 static void CheckDownloadedGroups(NSMutableString *report) {
     LCUCThemeSettingsVC *settings = [LCUCThemeSettingsVC new];
     NSData *json = [NSData dataWithContentsOfFile:@"tests/fixtures/whale-chan/theme.json"];
@@ -69,7 +86,7 @@ int main(int argc, char **argv) {
         for (NSNumber *width in @[@390, @320, @369, @600]) {
             page.view.frame = CGRectMake(0, 0, width.doubleValue, 680);
             [page.view layoutIfNeeded];
-            for (NSNumber *index in @[@0, @1, @2, @3, @0]) {
+            for (NSNumber *index in @[@0, @1, @2, @3, @4, @0]) {
                 tabs.selectedSegmentIndex = index.integerValue;
                 [page _sourceChanged];
                 [page.view setNeedsUpdateConstraints];
@@ -79,14 +96,14 @@ int main(int argc, char **argv) {
                 CGRect tabRect = [tabs convertRect:tabs.bounds toView:page.view];
                 CGRect searchRect = [search convertRect:search.bounds toView:page.view];
                 CGRect contentRect = [content convertRect:content.bounds toView:page.view];
-                BOOL codex = index.integerValue == 0;
                 BOOL valid = tabs && search && content && CGRectGetMinX(tabRect) >= 15.9 &&
                     CGRectGetMaxX(tabRect) <= width.doubleValue - 15.9 && tabRect.size.width > 200 &&
-                    tabRect.size.height >= 30 && tabRect.size.height <= 44 && search.hidden != codex &&
-                    fabs(CGRectGetMinY(contentRect) - CGRectGetMaxY(codex ? searchRect : tabRect) - 4) <= 1 &&
-                    (!codex || (searchRect.size.height >= 44 && CGRectGetMinY(searchRect) >= CGRectGetMaxY(tabRect) &&
-                                CGRectGetMinX(searchRect) >= 0 && CGRectGetMaxX(searchRect) <= width.doubleValue)) &&
-                    tabs.numberOfSegments == 4;
+                    tabRect.size.height >= 30 && tabRect.size.height <= 44 && !search.hidden &&
+                    fabs(CGRectGetMinY(contentRect) - CGRectGetMaxY(searchRect) - 4) <= 1 &&
+                    searchRect.size.height >= 44 && CGRectGetMinY(searchRect) >= CGRectGetMaxY(tabRect) &&
+                    CGRectGetMinX(searchRect) >= 0 && CGRectGetMaxX(searchRect) <= width.doubleValue &&
+                    NavSegmentOK(page) &&
+                    tabs.numberOfSegments == 5;
                 [report appendFormat:@"%@ %@ %@ %@ %@\n", valid ? @"PASS" : @"FAIL", width, index,
                     NSStringFromCGRect(tabRect), NSStringFromCGRect(searchRect)];
                 if (width.integerValue == 369) {
@@ -99,6 +116,22 @@ int main(int argc, char **argv) {
             }
         }
         CheckClawdCatalog(page, report);
+        // 非 Codex 来源本地实时过滤：命中/不命中/清空恢复，且各来源搜索词互不串
+        search.text = @"clawd";
+        [page searchBar:search textDidChange:@"clawd"];
+        BOOL hit = [page _items].count == 1;
+        search.text = @"zzz-no-match";
+        [page searchBar:search textDidChange:@"zzz-no-match"];
+        BOOL miss = [page _items].count == 0;
+        search.text = @"";
+        [page searchBar:search textDidChange:@""];
+        BOOL restored = [page _items].count == 1;
+        tabs.selectedSegmentIndex = 4;
+        [page _sourceChanged];
+        BOOL isolated = search.text.length == 0 && !search.hidden &&
+            NavSegmentOK(page);
+        [report appendFormat:@"%@ local search filter\n",
+            hit && miss && restored && isolated ? @"PASS" : @"FAIL"];
         tabs.selectedSegmentIndex = 0;
         [page _sourceChanged];
         search.text = @"  cat & dog  ";

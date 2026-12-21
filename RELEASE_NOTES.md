@@ -1,5 +1,5 @@
-## LCUpdateChecker 0.9.19
+## LCUpdateChecker 0.9.20
 
-修复桌宠多任务跟随：按 LC 多任务最前窗口即时判定当前页面，切换 App 动画立即跟随，回主页立即恢复，不再时行时不行或延迟出现。
+下载主题页优化：右上角「刷新 | 清理」二合一扁平按钮，五分组统一，点哪头哪头生效；搜索框五分组都显示；Muse 分组新动画排在前面、旧版在后面。
 
-Fixed desktop-pet multitasking follow: the current page is now detected instantly from LiveContainer's frontmost multitask window, so the pet follows app switches immediately and returns on the home screen without delay.
+Download themes page: a flat two-in-one Refresh | Clean button for all five groups, search box shown in every group, and newest Muse animations listed first with older ones after.

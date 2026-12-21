@@ -26,7 +26,7 @@
 #import "LCUCAuditPolicy.h"
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.19"
+#define LCUC_VERSION @"0.9.20"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;

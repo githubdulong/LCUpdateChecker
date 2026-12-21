@@ -13,7 +13,7 @@ fi
 { sed 's/^__attribute__((constructor)) static void LCUCInit/static void LCUCInit/' LCUpdateChecker.m; echo; cat tests/test_download_header.m; } |
     xcrun clang "${target[@]}" -isysroot "$sdk" -fobjc-arc -I. \
         -framework UIKit -framework Foundation -framework Security -framework QuartzCore -framework CoreGraphics \
-        -framework UserNotifications -framework ImageIO -framework AVFoundation -framework CoreMedia \
+        -framework UserNotifications -framework BackgroundTasks -framework ImageIO -framework AVFoundation -framework CoreMedia \
         -framework UniformTypeIdentifiers -lcompression -x objective-c - -o "$work/HeaderTest"
 if [[ $# -gt 0 ]]; then
     xcrun simctl spawn "$1" "$work/HeaderTest" "$work"
