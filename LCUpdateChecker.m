@@ -36,7 +36,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.23"
+#define LCUC_VERSION @"0.9.24"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -2520,7 +2520,7 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
     self.attempt++;
     NSString *dl=self.update.downloadURL;
     if(!dl.length){[self fail:LCUC_L(@"下载地址为空")];return;}
-    self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"正在下载 %@ %@%@…"),self.update.appName,self.update.latestVersion,
+    self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"正在下载 %@ %@%@…"),self.update.appName,LCUCShortVersionForDisplay(self.update.latestVersion),
         self.attempt>1?[NSString stringWithFormat:LCUC_L(@"（第 %ld 次尝试）"),(long)self.attempt]:@""];
     self.progress.progress=0;
     // 本地 IPA：直接复制到下载目录交 LC
@@ -2564,9 +2564,9 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
 - (void)URLSession:(NSURLSession*)s downloadTask:(NSURLSessionDownloadTask*)t didWriteData:(int64_t)w totalBytesWritten:(int64_t)total totalBytesExpectedToWrite:(int64_t)exp{
     if(exp>0){
         self.progress.progress=(float)total/exp;
-        self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"正在下载 %@ %@\n%.1f / %.1f MB（%d%%）"),self.update.appName,self.update.latestVersion,
+        self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"正在下载 %@ %@\n%.1f / %.1f MB（%d%%）"),self.update.appName,LCUCShortVersionForDisplay(self.update.latestVersion),
             total/1048576.0,exp/1048576.0,(int)(100.0*total/exp)];
-    }else self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"正在下载 %@ %@\n已下载 %.1f MB"),self.update.appName,self.update.latestVersion,total/1048576.0];
+    }else self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"正在下载 %@ %@\n已下载 %.1f MB"),self.update.appName,LCUCShortVersionForDisplay(self.update.latestVersion),total/1048576.0];
 }
 - (void)URLSession:(NSURLSession*)s downloadTask:(NSURLSessionDownloadTask*)t didFinishDownloadingToURL:(NSURL*)loc{
     // tmp 文件在回调返回后即被系统删除：必须在回调内同步落盘，第一件事就 move，
@@ -2627,11 +2627,27 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
     }
     NSString *ipaVer=SafeString(info[@"CFBundleShortVersionString"])?:SafeString(info[@"CFBundleVersion"]);
     NSString *installedVer=LiveLocalVersion(self.update);
-    if(LCUCDownloadVersionDecision(ipaVer,self.update.latestVersion,installedVer)!=0){
+    NSInteger dlDecision=LCUCDownloadVersionDecision(ipaVer,self.update.latestVersion,installedVer);
+    if(dlDecision!=0){
         LCUC_LOG(@"ipa version rejected: pkg %@ installed %@ target %@",
                  ipaVer?:@"(解析失败)",installedVer,self.update.latestVersion);
         if(!self.localSamePath)[NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
         self.noRetry=YES;
+        if(dlDecision==1&&ipaVer.length){
+            // 实测包内版本不高于已装（如 ryP0 hash 源版本、包内实为已装 1.0.6）：
+            // 自动记版本映射 handled，同一源版本/hash 不再提醒（源再发新 hash/
+            // 新版本照常提醒）。旧版只取消安装不记录，下一轮检测又冒出来，
+            // 用户忽略此版本也压不住。清当前更新/缓存/角标立即生效。
+            NSString *ipaBuild=SafeString(info[@"CFBundleVersion"]);
+            RecordVersionMap(self.update.bundleId,self.update.latestVersion,ipaVer,
+                             ipaBuild,@"download-not-newer");
+            dispatch_async(dispatch_get_main_queue(),^{
+                [gUpdates removeObjectForKey:self.update.bundleId];
+                SaveCache(gUpdates); SyncAppBadge();
+                [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCUpdatesChanged" object:nil];
+                [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCFloatStateChanged" object:nil];
+            });
+        }
         [self fail:[NSString stringWithFormat:LCUC_L(@"下载的 IPA 版本 %@ 不高于已安装 %@，已取消安装"),
             ipaVer?:LCUC_L(@"无法解析"),installedVer?:@""]];
         return;
@@ -2735,7 +2751,7 @@ static void StartUpdateQueue(NSArray<LCUCUpdate*> *updates){
     [self.view addSubview:card];
     UILabel *ver=[UILabel new]; ver.translatesAutoresizingMaskIntoConstraints=NO;
     ver.font=LCUCFontPreviewName();
-    ver.text=[NSString stringWithFormat:@"%@  →  %@",LiveLocalVersion(self.update),self.update.latestVersion];
+    ver.text=[NSString stringWithFormat:@"%@  →  %@",LiveLocalVersion(self.update),LCUCShortVersionForDisplay(self.update.latestVersion)];
     UILabel *src=[UILabel new]; src.translatesAutoresizingMaskIntoConstraints=NO;
     src.font=LCUCFontRowDetail(); src.textColor=LCUCColorRowDetail();
     src.text=[NSString stringWithFormat:LCUC_L(@"来源：%@"),self.update.sourceName?:@""];
@@ -2777,6 +2793,7 @@ static void ShowUpdateDetail(LCUCUpdate *up){
 
 // ---------- 红点 ----------
 static const void *kBadgeKey=&kBadgeKey, *kBadgeBidKey=&kBadgeBidKey, *kSliderRowKey=&kSliderRowKey;
+static NSString *LCUCResolveUpdateKey(NSString *bid);
 @interface LCUCBadgeHandler : NSObject
 + (instancetype)shared;
 - (void)showMenuForBid:(NSString*)bid;
@@ -2785,10 +2802,15 @@ static const void *kBadgeKey=&kBadgeKey, *kBadgeBidKey=&kBadgeBidKey, *kSliderRo
 + (instancetype)shared{static id s;static dispatch_once_t t;dispatch_once(&t,^{s=[self new];});return s;}
 - (void)showMenuForBid:(NSString*)bid{
     if(!bid)return;
-    LCUCUpdate *up=gUpdates[bid]; if(!up)return;
+    LCUCUpdate *up=gUpdates[bid];
+    if(!up){ // badge 可能带 patch 后 cfBundleId，解析回原始 bundleId，
+             // 否则忽略写到 cf 键、检测按原始键查，忽略永不生效
+        NSString *key=LCUCResolveUpdateKey(bid); if(key){bid=key;up=gUpdates[bid];} }
+    if(!up)return;
+    bid=up.bundleId;
     NSString *warn=(VersionJumpSuspicious(up.localVersion,up.latestVersion)&&!up.crossValidated)?LCUC_L(@"\n⚠️ 版本跨度异常，可能误匹配，请核对来源"):(up.crossValidated?LCUC_L(@"\n源与 GitHub 版本一致，已交叉验证"):@"");
     UIAlertController *ac=[UIAlertController alertControllerWithTitle:up.appName
-        message:[NSString stringWithFormat:LCUC_L(@"%@ → %@\n来源：%@%@"),LiveLocalVersion(up),up.latestVersion,up.sourceName?:@"",warn]
+        message:[NSString stringWithFormat:LCUC_L(@"%@ → %@\n来源：%@%@"),LiveLocalVersion(up),LCUCShortVersionForDisplay(up.latestVersion),up.sourceName?:@"",warn]
         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"更新") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
         StartUpdateDownload(up); // 插件内下载 -> 交 LC 安装（覆盖/新建由 LC 弹），不跳 Web
@@ -2798,7 +2820,11 @@ static const void *kBadgeKey=&kBadgeKey, *kBadgeBidKey=&kBadgeBidKey, *kSliderRo
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"忽略此版本") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
         NSMutableDictionary *ig=[SafeDict(LCUCDetectValue(kIgnored)) mutableCopy];
-        ig[bid]=up.latestVersion; LCUCDetectSet(kIgnored,ig); [UD() synchronize];
+        // hash 版本规范化存储（去空白/小写），源大小写漂移也持久命中忽略
+        NSString *igVer=[up.latestVersion stringByTrimmingCharactersInSet:
+                         NSCharacterSet.whitespaceCharacterSet];
+        if(LCUCVMIsHashLikeVersion(igVer))igVer=igVer.lowercaseString;
+        ig[bid]=igVer; LCUCDetectSet(kIgnored,ig); [UD() synchronize];
         [gUpdates removeObjectForKey:bid]; SaveCache(gUpdates);
         SyncAppBadge();
         [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCUpdatesChanged" object:nil];
@@ -4398,7 +4424,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
         else if(ip.row-1<(NSInteger)SortedUpdates().count){LCUCUpdate *up=SortedUpdates()[ip.row-1];
             c.textLabel.text=up.appName;
             c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
-            c.detailTextLabel.text=[NSString stringWithFormat:@"%@ → %@",up.localVersion,up.latestVersion];}
+            c.detailTextLabel.text=[NSString stringWithFormat:@"%@ → %@",up.localVersion,LCUCShortVersionForDisplay(up.latestVersion)];}
     }else if(item>=100){
         c.textLabel.font=LCUCFontRowDetail();c.textLabel.textColor=LCUCColorRowDetail();
         c.selectionStyle=UITableViewCellSelectionStyleNone;

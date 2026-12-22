@@ -49,10 +49,31 @@ static inline NSComparisonResult LCUCVMCompareVersions(NSString *a, NSString *b)
     if (!preA && preB) return NSOrderedDescending;
     return NSOrderedSame;
 }
+// hash 型源版本（ryP0 把 commit/文件 hash 当 version，如 e559e7cc...）：
+// 与数字 plist 无法比大小，旧比较把 hash 判得比 1.0.6 还小，映射永不记录，
+// 下载校验拒绝后下一轮又提醒、忽略也压不住新一轮。识别为非数字版本。
+static inline BOOL LCUCVMIsHashLikeVersion(NSString *v) {
+    NSString *s = [LCUCVMSafeString(v) stringByTrimmingCharactersInSet:
+                   NSCharacterSet.whitespaceCharacterSet] ?: @"";
+    if (s.length < 7) return NO;
+    if ([s hasPrefix:@"v"] || [s hasPrefix:@"V"]) s = [s substringFromIndex:1];
+    BOOL allHex = YES;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            { allHex = NO; break; }
+    }
+    if (allHex) return YES; // 纯 hex 长串必是 hash（数字版本号含点）
+    // 其他非数字开头版本（无法解析数字核心）同样按不可比处理
+    unichar c0 = [s characterAtIndex:0];
+    return !(c0 >= '0' && c0 <= '9');
+}
 // 只在源版本高于 plist 版本时记录：plist 更高/相等不会死循环，不记。
+// hash 型源版本例外：实测包内 plist 后必须记录，否则每轮重复提醒。
 static inline BOOL LCUCVMShouldRecord(NSString *srcVer, NSString *plistVer) {
     if (!LCUCVMSafeString(srcVer).length || !LCUCVMSafeString(plistVer).length)
         return NO;
+    if (LCUCVMIsHashLikeVersion(srcVer)) return YES;
     return LCUCVMCompareVersions(srcVer, plistVer) == NSOrderedDescending;
 }
 // 判定抑制：源版本未超过记录、已安装 plist 与记录一致、build 未变（任一未知
@@ -66,7 +87,15 @@ static inline BOOL LCUCVMIsSuppressed(NSDictionary *entry, NSString *srcVer,
     if (!recSrc.length || !recPlist.length) return NO;
     if (!LCUCVMSafeString(srcVer).length || !LCUCVMSafeString(installedVer).length)
         return NO;
-    if (LCUCVMCompareVersions(srcVer, recSrc) == NSOrderedDescending) return NO;
+    if (LCUCVMIsHashLikeVersion(recSrc) || LCUCVMIsHashLikeVersion(srcVer)) {
+        // hash 只认完全相同（大小写不敏感）：不同 hash 可能是新构建，重新提醒；
+        // 绝不按字典序比大小（旧逻辑 hash 恒小于数字版，抑制永不成立）。
+        NSString *a = [[LCUCVMSafeString(srcVer) stringByTrimmingCharactersInSet:
+                        NSCharacterSet.whitespaceCharacterSet] lowercaseString];
+        NSString *b = [[recSrc stringByTrimmingCharactersInSet:
+                        NSCharacterSet.whitespaceCharacterSet] lowercaseString];
+        if (![a isEqualToString:b]) return NO;
+    } else if (LCUCVMCompareVersions(srcVer, recSrc) == NSOrderedDescending) return NO;
     if (LCUCVMCompareVersions(installedVer, recPlist) != NSOrderedSame) return NO;
     NSString *ib = LCUCVMSafeString(installedBuild);
     if (recBuild.length && ib.length && ![recBuild isEqualToString:ib]) return NO;
@@ -79,9 +108,14 @@ static inline BOOL LCUCVMShouldStore(NSDictionary *old, NSString *srcVer,
     if (![old isKindOfClass:NSDictionary.class]) return YES;
     NSString *oldSrc = LCUCVMSafeString(old[@"src"]);
     if (!oldSrc.length) return YES;
-    NSComparisonResult c = LCUCVMCompareVersions(srcVer, oldSrc);
-    if (c == NSOrderedDescending) return YES;
-    if (c == NSOrderedAscending) return NO; // 旧映射对应更高源版本，保留
+    if (LCUCVMIsHashLikeVersion(srcVer) || LCUCVMIsHashLikeVersion(oldSrc)) {
+        // hash 映射：同 hash 同 plist/build 不重写；hash 变了覆盖为最新实测
+        if ([srcVer caseInsensitiveCompare:oldSrc] != NSOrderedSame) return YES;
+    } else {
+        NSComparisonResult c = LCUCVMCompareVersions(srcVer, oldSrc);
+        if (c == NSOrderedDescending) return YES;
+        if (c == NSOrderedAscending) return NO; // 旧映射对应更高源版本，保留
+    }
     if (LCUCVMCompareVersions(plistVer, LCUCVMSafeString(old[@"plist"]) ?: @"")
             != NSOrderedSame) return YES;
     NSString *ob = LCUCVMSafeString(old[@"build"]) ?: @"";
