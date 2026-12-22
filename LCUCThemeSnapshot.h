@@ -265,7 +265,7 @@
         if (ld[@"centerXRatio"] && ld[@"centerXRatio"] != NSNull.null &&
             (!LCUCThemeParseFiniteNumber(ld[@"centerXRatio"], &lay.centerXRatio) ||
              lay.centerXRatio < 0 || lay.centerXRatio > 1)) {
-            if (outError) *outError = @"layout.centerXRatio 越界";
+            if (outError) *outError = LCUC_L(@"layout.centerXRatio 越界");
             return nil;
         }
         if (ld[@"contentBox"] && ld[@"contentBox"] != NSNull.null) {
@@ -313,7 +313,7 @@
     for (NSString *file in fileScales) {
         double scale = 0;
         if (!LCUCThemeParseFiniteNumber(fileScales[file], &scale) || scale <= 0) {
-            if (outError) *outError = @"objectScale.fileScales 比例无效";
+            if (outError) *outError = LCUC_L(@"objectScale.fileScales 比例无效");
             return nil;
         }
     }

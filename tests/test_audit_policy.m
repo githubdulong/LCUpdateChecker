@@ -57,6 +57,52 @@ int main(void){@autoreleasepool{
  CHECK(!LCUCIsAppIgnoredIn(cands,@"com.y"),"handled not app ignored");
  CHECK(!LCUCIsAppIgnoredIn(cands,nil),"app ignored nil bid");
 
+ // 版本忽略：只匹配被忽略的那个版本，新版本/hash 必须重新提醒
+ // Facet 实测形态：源版本是 commit hash，旧版按字符串比大小会永久吞新版
+ NSDictionary *igHash=@{@"com.facet":@"b60a95af1234567890abcdef1234567890ab44da4"};
+ CHECK(LCUCIsVersionIgnoredIn(igHash,@"com.facet",@"b60a95af1234567890abcdef1234567890ab44da4"),
+       "version ignore same hash suppressed");
+ CHECK(LCUCIsVersionIgnoredIn(igHash,@"com.facet",@"B60A95AF1234567890ABCDEF1234567890AB44DA4"),
+       "version ignore hash case-insensitive");
+ CHECK(!LCUCIsVersionIgnoredIn(igHash,@"com.facet",@"a111111111111111111111111111111111111111"),
+       "version ignore new hash alphabetically lower reminds again");
+ CHECK(!LCUCIsVersionIgnoredIn(igHash,@"com.facet",@"f222222222222222222222222222222222222222"),
+       "version ignore new hash alphabetically higher reminds again");
+ CHECK(!LCUCIsVersionIgnoredIn(igHash,@"com.facet",@"0.2.7"),
+       "version ignore hash then real version reminds again");
+ CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"0.2.6"},@"com.x",@"b60a95af1234567890abcdef1234567890ab44da4"),
+       "version ignore real then hash reminds again");
+ CHECK(LCUCIsVersionIgnoredIn(@{@"com.x":@"1.98.16"},@"com.x",@"v1.98.16"),
+       "version ignore v-prefix same version");
+ CHECK(LCUCIsVersionIgnoredIn(@{@"com.x":@"v1.98.16"},@"com.x",@"1.98.16"),
+       "version ignore stored v-prefix same version");
+ CHECK(LCUCIsVersionIgnoredIn(@{@"com.x":@"1.0"},@"com.x",@"1.0.0"),
+       "version ignore 1.0 equals 1.0.0");
+ CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"1.98.16"},@"com.x",@"1.98.17"),
+       "version ignore higher version reminds again");
+ CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"1.98.16"},@"com.x",@"1.98.15"),
+       "version ignore different lower version not matched");
+ CHECK(LCUCIsVersionIgnoredIn(@{@"com.x":@"1.0-beta"},@"com.x",@"1.0-beta"),
+       "version ignore same prerelease");
+ CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"1.0-beta"},@"com.x",@"1.0"),
+       "version ignore prerelease then release reminds");
+ CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"1.0-beta"},@"com.x",@"1.0-beta2"),
+       "version ignore different prerelease reminds");
+ CHECK(!LCUCIsVersionIgnoredIn(igHash,@"com.other",@"b60a95af1234567890abcdef1234567890ab44da4"),
+       "version ignore other bid not suppressed");
+ CHECK(!LCUCIsVersionIgnoredIn(igHash,@"com.facet",nil),"version ignore nil version");
+ CHECK(!LCUCIsVersionIgnoredIn(nil,@"com.facet",@"1.0"),"version ignore nil table");
+ // App 忽略与版本忽略独立：App 忽略不看版本，一直抑制直到取消
+ CHECK(LCUCIsAppIgnoredIn(cands,@"com.x")&&
+       !LCUCIsVersionIgnoredIn(@{@"com.x":@"1.0"},@"com.x",@"2.0"),
+       "app ignore persists across versions, version ignore does not");
+ // 忽略列表短显示
+ CHECK([LCUCShortVersionForDisplay(@"b60a95af1234567890abcdef1234567890ab44da4")
+        isEqualToString:@"b60a95af…44da4"],"short display hash truncated");
+ CHECK([LCUCShortVersionForDisplay(@"1.98.16") isEqualToString:@"1.98.16"],
+       "short display normal version unchanged");
+ CHECK([LCUCShortVersionForDisplay(nil) isEqualToString:@""],"short display nil empty");
+
  // 桌宠跟随当前页面：最新激活者胜，旧页立即消失
  // 打开第一个：无认领 -> 写并显示
  CHECK(LCUCPetFollowDecision(YES,NO,YES,YES,0,0,0,111,1000,1000)==LCUCPetClaimWrite,

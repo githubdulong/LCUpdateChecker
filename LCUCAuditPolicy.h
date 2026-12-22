@@ -97,6 +97,74 @@ static inline BOOL LCUCIsAppIgnoredIn(NSDictionary *candidates, NSString *bid) {
     return [e[@"ignored"] isKindOfClass:NSNumber.class] && [e[@"ignored"] boolValue];
 }
 
+// ---- 版本忽略判定（忽略此版本）：只匹配被忽略的那个版本 ----
+// 旧实现用 CompareVersions(ver,ignored)<=0：普通版本号没事，但源版本是
+// commit hash（如 Facet b60a95af...44da4）时退化成字符串比大小，新 hash
+// 或新版本号只要字典序排在被忽略 hash 前面就被永久吞掉、再不提醒。
+// 口径：同一版本才忽略（v 前缀、1.0 与 1.0.0 视为同一版）；不同版本号/
+// 不同 hash 一律重新提醒。App 忽略与此独立，一直不提醒直到取消。
+static inline NSString *LCUCVersionIgnoreNorm(NSString *s) {
+    if (![s isKindOfClass:NSString.class]) return @"";
+    s = [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (s.length > 1 && ([s hasPrefix:@"v"] || [s hasPrefix:@"V"]) &&
+        [NSCharacterSet.decimalDigitCharacterSet characterIsMember:[s characterAtIndex:1]])
+        s = [s substringFromIndex:1];
+    return s;
+}
+// 数字核心版本解析：1.98.16 / 1.0-beta / 1.0rc1 / 1.0+build。
+// 成功时 parts=数字段、suffix=预发布后缀（小写，无后缀为空串）。
+static inline BOOL LCUCVersionNumericCore(NSString *s, NSArray **parts, NSString **suffix) {
+    if (!s.length || ![NSCharacterSet.decimalDigitCharacterSet characterIsMember:[s characterAtIndex:0]])
+        return NO;
+    NSUInteger i = 0;
+    while (i < s.length) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= '0' && c <= '9') || c == '.') i++; else break;
+    }
+    NSString *core = [s substringToIndex:i];
+    NSString *rest = [s substringFromIndex:i];
+    NSMutableArray *ps = [NSMutableArray array];
+    for (NSString *p in [core componentsSeparatedByString:@"."]) {
+        if (!p.length) return NO;
+        [ps addObject:@(p.integerValue)];
+    }
+    NSRange plus = [rest rangeOfString:@"+"];
+    if (plus.location != NSNotFound) rest = [rest substringToIndex:plus.location];
+    rest = [rest stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"-_."]];
+    if (parts) *parts = ps;
+    if (suffix) *suffix = rest.lowercaseString;
+    return YES;
+}
+static inline BOOL LCUCVersionIgnoreMatches(NSString *ignoredVer, NSString *ver) {
+    NSString *a = LCUCVersionIgnoreNorm(ignoredVer), *b = LCUCVersionIgnoreNorm(ver);
+    if (!a.length || !b.length) return NO;
+    if ([a caseInsensitiveCompare:b] == NSOrderedSame) return YES;
+    NSArray *ap = nil, *bp = nil; NSString *as = nil, *bs = nil;
+    if (!LCUCVersionNumericCore(a, &ap, &as) || !LCUCVersionNumericCore(b, &bp, &bs))
+        return NO; // hash 等非数字版本：只认完全相同，不同 hash 重新提醒
+    if (![as isEqualToString:bs]) return NO;
+    for (NSUInteger i = 0; i < MAX(ap.count, bp.count); i++) {
+        NSInteger av = i < ap.count ? [ap[i] integerValue] : 0;
+        NSInteger bv = i < bp.count ? [bp[i] integerValue] : 0;
+        if (av != bv) return NO;
+    }
+    return YES;
+}
+static inline BOOL LCUCIsVersionIgnoredIn(NSDictionary *ignored, NSString *bid, NSString *ver) {
+    if (!bid.length || !ver.length || ![ignored isKindOfClass:NSDictionary.class]) return NO;
+    id ig = ignored[bid];
+    return [ig isKindOfClass:NSString.class] && LCUCVersionIgnoreMatches(ig, ver);
+}
+// 忽略列表短显示：hash 长串截成 b60a95af…44da4，普通版本号原样。
+static inline NSString *LCUCShortVersionForDisplay(NSString *ver) {
+    if (![ver isKindOfClass:NSString.class]) return @"";
+    NSString *s = [ver stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (s.length <= 16) return s;
+    return [NSString stringWithFormat:@"%@…%@",
+        [s substringToIndex:8], [s substringFromIndex:s.length - 5]];
+}
+
 // ---- 多 guest 宠物认领决策：永远跟随当前前台页面 ----
 // 认领记录 {pid, at=心跳, activeAt=该进程最近一次 DidBecomeActive}。
 // 最新激活者胜：切到第二个 App 时新前台 activeAt 更新，立即接管不等旧心跳过期；

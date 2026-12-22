@@ -24,13 +24,92 @@
 #import "LCUCVersionMapPolicy.h"
 #import "LCUCGuestCheckPolicy.h"
 #import "LCUCAuditPolicy.h"
+#import "LCUCFullLog.h"
+#import "LCUCProgress.h"
+#import "LCUCBackup.h"
+#import "LCUCWebDAV.h"
+#import "LCUCKeychainBackup.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.20"
+#define LCUC_VERSION @"0.9.22"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
+// ===== 全量日志（默认开、无开关）：每行同步 append 写盘，杀后台/崩溃不丢；
+// DiagReset 只清诊断日志 LCUC.log，永不清全量。8MB 轮转保留 full.log+full.1.log 两份，
+// 最新一次完整记录必在其中。导出入口只在连点版本号 5 次的调试窗，不公开说明。=====
+static NSString *LCUCFullLogDir(void){
+    NSString *docs=LCUCDocuments();
+    return docs?[LCUCPluginRoot(docs) stringByAppendingPathComponent:@"logs"]:nil;
+}
+static BOOL gFullLogEnabled=NO; // inert/SideStore/扩展进程不写：constructor 同步写盘违背后台零启动、与 SideStore 刷新竞态
+static dispatch_queue_t LCUCFullLogQueue(void){
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once,^{ q=dispatch_queue_create("LCUC.fulllog",DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+static void LCUCFullLogAppendSync(NSString *line, BOOL nonBlockingLock){
+    @try{
+        static NSString *dir; static dispatch_once_t once;
+        dispatch_once(&once,^{ dir=LCUCFullLogDir();
+            if(dir)[NSFileManager.defaultManager createDirectoryAtPath:dir
+                withIntermediateDirectories:YES attributes:nil error:nil]; });
+        if(!dir)return;
+        struct timeval tv; gettimeofday(&tv,NULL);
+        struct tm tmv; localtime_r(&tv.tv_sec,&tmv);
+        char tbuf[64]; strftime(tbuf,sizeof(tbuf),"%Y-%m-%d %H:%M:%S",&tmv);
+        char zbuf[16]; strftime(zbuf,sizeof(zbuf),"%z",&tmv);
+        NSString *entry=[NSString stringWithFormat:@"[%s.%03d %s pid=%d] %@\n",
+            tbuf,(int)(tv.tv_usec/1000),zbuf,(int)getpid(),line];
+        NSData *data=[entry dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *cur=[dir stringByAppendingPathComponent:@"full.log"];
+        NSString *prev=[dir stringByAppendingPathComponent:@"full.1.log"];
+        NSString *lockPath=[dir stringByAppendingPathComponent:@"full.lock"];
+        int lfd=open(lockPath.fileSystemRepresentation,O_CREAT|O_RDWR,0644);
+        if(lfd>=0&&flock(lfd,LOCK_EX|(nonBlockingLock?LOCK_NB:0))!=0){
+            close(lfd); return; // 崩溃 handler 拿不到锁直接跳过，防自死锁
+        }
+        struct stat st;
+        unsigned long long size=(stat(cur.fileSystemRepresentation,&st)==0)?(unsigned long long)st.st_size:0;
+        if(LCUCFullLogShouldRotate(size,data.length)){
+            unlink(prev.fileSystemRepresentation);
+            rename(cur.fileSystemRepresentation,prev.fileSystemRepresentation);
+        }
+        int fd=open(cur.fileSystemRepresentation,O_CREAT|O_WRONLY|O_APPEND,0644);
+        if(fd>=0){ const uint8_t *b=data.bytes; NSUInteger left=data.length;
+            while(left>0){ ssize_t w=write(fd,b,left); if(w<=0)break; b+=w; left-=w; }
+            close(fd); }
+        if(lfd>=0){ flock(lfd,LOCK_UN); close(lfd); }
+    }@catch(NSException *e){}
+}
+static void LCUCFullLogAppend(NSString *line){
+    if(!gFullLogEnabled)return;
+    dispatch_async(LCUCFullLogQueue(),^{ LCUCFullLogAppendSync(line,NO); });
+}
+static void LCUCFullLogSync(void){ // 退后台/导出前落盘：先排空异步队列再 fsync
+    if(gFullLogEnabled)dispatch_sync(LCUCFullLogQueue(),^{});
+    @try{ NSString *dir=LCUCFullLogDir(); if(!dir)return;
+        int fd=open([dir stringByAppendingPathComponent:@"full.log"].fileSystemRepresentation,O_RDWR);
+        if(fd>=0){ fsync(fd); close(fd); } }@catch(NSException *e){}
+}
+static NSString *LCUCFullLogRawText(void){ // prev+current 拼接，时间序完整
+    NSString *dir=LCUCFullLogDir(); if(!dir)return @"";
+    NSMutableString *out=[NSMutableString string];
+    for(NSString *name in @[@"full.1.log",@"full.log"]){
+        // 容错解码：崩溃写一半的尾行不能让整份日志变空白
+        NSString *t=LCUCFullLogDecodeData([NSData dataWithContentsOfFile:
+            [dir stringByAppendingPathComponent:name]]);
+        if(t.length)[out appendString:t];
+    }
+    return out;
+}
 static void LCUCFileLog(NSString *line){
+    // 全量日志先同步落盘（RESET 标记也记，证明诊断被清过、全量没清）
+    LCUCFullLogAppend([line isEqualToString:@"\x01RESET"]?@"--- diag reset (full log kept) ---":line);
     // 异步串行写日志：旧版每行同步 open/write/close，诊断几十行全堵调用线程（启动/检测卡顿）
     static dispatch_queue_t q; static dispatch_once_t once; static NSString *path;
     dispatch_once(&once,^{ q=dispatch_queue_create("LCUC.log",DISPATCH_QUEUE_SERIAL);
@@ -362,14 +441,13 @@ static NSComparisonResult CompareVersions(NSString *a,NSString *b){ // a vs b，
     }
     return NSOrderedSame;
 }
-// 忽略判定：忽略的版本及更低版本全不再提醒，直到更高版本出现。
-// 必须用版本比较，不能字符串精确比较：GitHub tag 是 v1.98.16、源内是 1.98.16，
-// 旧版 isEqualToString 不相等，忽略后检测一次又出现（iCTRL 实测）。
+// 忽略判定：只忽略被忽略的那个版本，新版本（不同版本号/hash）重新提醒。
+// 纯逻辑在 LCUCAuditPolicy.h：v1.98.16 与 1.98.16 视为同一版（iCTRL 实测），
+// hash 版本只认完全相同——旧版按大小比较会把字典序更靠前的新 hash/新版本
+// 永久吞掉（Facet b60a95af... 实测风险）。源/GitHub/本地/缓存/后台/终过滤
+// 全走这里，红点/角标/通知随 gUpdates 同口径。
 static BOOL IsIgnoredVersion(NSDictionary *ignored,NSString *bid,NSString *ver){
-    if(!bid.length||!ver.length)return NO;
-    NSString *ig=SafeString(SafeDict(ignored)[bid]);
-    if(!ig.length)return NO;
-    return CompareVersions(ver,ig)!=NSOrderedDescending;
+    return LCUCIsVersionIgnoredIn(SafeDict(ignored),bid,ver);
 }
 static NSDictionary *IgnoredVersions(void){return SafeDict(LCUCDetectValue(kIgnored));}
 // App 忽略统一出口：源/GitHub/本地/hint/缓存/通知/红点全走这里过滤
@@ -511,7 +589,9 @@ static void SyncAppBadge(void){ // 通知角标与可更新数同步唯一出口
     // 持续占满，通知回调/界面都变慢不灵敏。直接按可更新数设置（通知关则清）。
     void (^apply)(void)=^{
         NSInteger n=0;
-        if(NotifyOn())for(NSString *bid in gUpdates)if(!IsAppIgnored(bid))n++;
+        NSDictionary *ignored=IgnoredVersions();
+        if(NotifyOn())for(NSString *bid in gUpdates)
+            if(!IsAppIgnored(bid)&&!IsIgnoredVersion(ignored,bid,gUpdates[bid].latestVersion))n++;
         UNUserNotificationCenter *nc=UNUserNotificationCenter.currentNotificationCenter;
         if(@available(iOS 16.0,*)) [nc setBadgeCount:n withCompletionHandler:nil];
         else UIApplication.sharedApplication.applicationIconBadgeNumber=n;
@@ -858,6 +938,53 @@ static NSArray<NSString*> *AllSourceURLsImpl(BOOL verbose){
     return out;
 }
 static NSArray<NSString*> *AllSourceURLs(void){return AllSourceURLsImpl(YES);}
+// 全量日志导出文本：当前状态快照（设备/设置/源/绑定/已安装/缓存更新）+ 全部日志记录。
+// token 只记已填/未填，永不写值；脱敏版再过 LCUCFullLogRedact。
+static NSString *LCUCFullLogExportText(BOOL redacted){
+    NSMutableString *o=[NSMutableString string];
+    struct utsname un; uname(&un);
+    NSDateFormatter *df=[NSDateFormatter new];
+    df.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    df.dateFormat=@"yyyy-MM-dd HH:mm:ss Z";
+    [o appendFormat:@"===== LCUpdateChecker full log =====\nexported: %@\nplugin: %@\n",
+        [df stringFromDate:NSDate.date],LCUC_VERSION];
+    [o appendFormat:@"device: %s  os: %@ %@  process: %@ pid=%d\n",
+        un.machine,UIDevice.currentDevice.systemName,UIDevice.currentDevice.systemVersion,
+        NSProcessInfo.processInfo.processName,(int)getpid()];
+    [o appendFormat:@"bundle: %@  guest=%d sideStore=%d liveProcess=%d extension=%d safeMode=%d\n",
+        NSBundle.mainBundle.bundleIdentifier?:@"-",LCUCIsGuestProcess(),LCUCIsSideStoreProcess(),
+        LCUCIsLiveProcess(),LCUCIsExtensionProcess(),gSafeMode];
+    [o appendFormat:@"settings: enabled=%d interval=%ldh scope=%ld trigger=%ld local=%d builtin=%d notify=%d badge=%ld tokenSet=%d\n",
+        Enabled(),(long)IntervalHours(),(long)Scope(),(long)TriggerType(),LocalCheckOn(),
+        BuiltinSourcesOn(),NotifyOn(),(long)BadgeStyle(),[UD() boolForKey:@"LCUC.tokenSet"]];
+    [o appendFormat:@"lastCheck=%.0f lastAuto=%.0f lastAttempt=%.0f lastBG=%.0f summary=%@\n",
+        LCUCDetectDouble(kLastCheck),LCUCDetectDouble(kLastAutoCheck),LCUCDetectDouble(kLastAttempt),
+        LCUCDetectDouble(@"LCUC.lastBGCheck"),SafeString([UD() objectForKey:kLastSummary])?:@"-"];
+    NSArray *srcs=AllSourceURLsImpl(NO);
+    [o appendFormat:@"sources(%lu):\n",(unsigned long)srcs.count];
+    for(NSString *u in srcs)[o appendFormat:@"  %@\n",u];
+    NSDictionary *bind=SafeDict(LCUCDetectValue(kBindings));
+    [o appendFormat:@"bindings(%lu):\n",(unsigned long)bind.count];
+    for(NSString *k in [bind.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        [o appendFormat:@"  %@ -> %@\n",k,bind[k]];
+    NSDictionary *ign=SafeDict(LCUCDetectValue(kIgnored));
+    [o appendFormat:@"ignored(%lu): %@\n",(unsigned long)ign.count,
+        [ign.allKeys sortedArrayUsingSelector:@selector(compare:)]];
+    NSArray *apps=InstalledAppsImpl(NO,NO);
+    [o appendFormat:@"installed(%lu):\n",(unsigned long)apps.count];
+    for(NSDictionary *a in apps)
+        [o appendFormat:@"  %@ %@ %@ build=%@\n",a[@"name"]?:@"-",a[@"bundleId"]?:@"-",
+            a[@"version"]?:@"-",a[@"build"]?:@"-"];
+    // gUpdates 只在主线程改：导出在后台时先回主线程拷快照，防枚举竞态崩溃
+    __block NSArray *updKeys=nil;
+    if(NSThread.isMainThread) updKeys=gUpdates.allKeys;
+    else dispatch_sync(dispatch_get_main_queue(),^{ updKeys=gUpdates.allKeys; });
+    [o appendFormat:@"cachedUpdates(%lu): %@\n",(unsigned long)updKeys.count,
+        [updKeys sortedArrayUsingSelector:@selector(compare:)]];
+    [o appendString:@"===== log records (all) =====\n"];
+    [o appendString:LCUCFullLogRawText()];
+    return redacted?LCUCFullLogRedact(o):o;
+}
 
 static NSDictionary *LatestVersionEntry(NSArray *vers,NSDictionary *app){
     NSDictionary *best=nil; NSString *bestVer=nil;
@@ -901,6 +1028,9 @@ static void CheckSourceMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                     if(![app isKindOfClass:NSDictionary.class])continue;
                     NSString *bid=SafeString(app[@"bundleIdentifier"]); NSDictionary *local=bid?byBid[bid]:nil;
                     if(!local)continue;
+                    // 源覆盖先记（渠道过滤/无版本之前，与后台口径一致）：
+                    // github-only 或源内无版本的 App 切回自动后不暂落待确定
+                    @synchronized(found){ [gSourceCoveredByURL[urlStr] addObject:local[@"bundleId"]]; }
                     if(!LCUCChannelAllowsSource(LCUCChannelPrefs(),local[@"bundleId"]))continue; // 用户选只用 GitHub
                     matched++;
                     NSDictionary *latest=LatestVersionEntry(SafeArray(app[@"versions"]),app);
@@ -909,8 +1039,7 @@ static void CheckSourceMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                     if(!newVer)continue;
                     @synchronized(found){ if(!gSourceLatest)gSourceLatest=[NSMutableDictionary dictionary];
                         NSString *old=gSourceLatest[local[@"bundleId"]];
-                        if(!old||CompareVersions(newVer,old)==NSOrderedDescending)gSourceLatest[local[@"bundleId"]]=newVer;
-                        [gSourceCoveredByURL[urlStr] addObject:local[@"bundleId"]]; }
+                        if(!old||CompareVersions(newVer,old)==NSOrderedDescending)gSourceLatest[local[@"bundleId"]]=newVer; }
                     if(IsAppIgnored(local[@"bundleId"]))continue; // App 忽略全渠道过滤
                     if(CompareVersions(newVer,local[@"version"])!=NSOrderedDescending)continue;
                     if(IsIgnoredVersion(ignored,local[@"bundleId"],newVer)){
@@ -1527,7 +1656,7 @@ static void CheckGitHubMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                 NSDictionary *oldEntry=SafeDict(candidates[bid]);
                 BOOL wasHandledOrIgnored=[oldEntry[@"ignored"] boolValue]||[oldEntry[@"handled"] boolValue];
                 BOOL autoBound=NO;
-                if(verified.count&&!wasHandledOrIgnored&&!verifyFailed){
+                if(verified.count&&!wasHandledOrIgnored&&!verifyFailed&&!searchFailed){ // 搜索不完整时领先差不可靠，不自动绑
                     NSDictionary *top=verified[0];
                     NSInteger topScore=[top[@"score"] integerValue];
                     NSInteger secondScore=verified.count>1?[verified[1][@"score"] integerValue]:0;
@@ -1855,8 +1984,10 @@ static void NotifyNewUpdatesImpl(NSDictionary *old,NSDictionary *found,BOOL manu
     if(!NotifyOn()){LCUC_LOG(@"notify off, skip notification");return;}
     NSMutableArray *fresh=[NSMutableArray array];
     NSDictionary *notified=SafeDict(LCUCDetectValue(kNotifiedVersions));
+    NSDictionary *ignored=IgnoredVersions();
     for(NSString *bid in found){
         if(IsAppIgnored(bid))continue;
+        if(IsIgnoredVersion(ignored,bid,((LCUCUpdate*)found[bid]).latestVersion))continue;
         LCUCUpdate *u=found[bid],*o=old[bid];
         BOOL isNew=!o||![SafeString(o.latestVersion) isEqualToString:SafeString(u.latestVersion)];
         BOOL neverNotified=![SafeString(notified[bid]) isEqualToString:SafeString(u.latestVersion)];
@@ -1876,7 +2007,11 @@ static void NotifyNewUpdatesImpl(NSDictionary *old,NSDictionary *found,BOOL manu
         NSMutableArray *names=[NSMutableArray array];
         for(LCUCUpdate *u in list)[names addObject:[NSString stringWithFormat:@"%@ %@→%@",u.appName,u.localVersion,u.latestVersion]];
         c.body=[names componentsJoinedByString:@"\n"];
-        SyncAppBadge(); c.badge=@(gUpdates.count);
+        SyncAppBadge();
+        NSInteger badgeN=0; NSDictionary *igNow=IgnoredVersions();
+        for(NSString *bid in gUpdates)
+            if(!IsAppIgnored(bid)&&!IsIgnoredVersion(igNow,bid,gUpdates[bid].latestVersion))badgeN++;
+        c.badge=@(badgeN);
         c.sound=UNNotificationSound.defaultSound;
         // 确定性 identifier：同批 bid+版本重复调度只替换同一条，不在通知中心堆叠
         NSMutableArray *identParts=[NSMutableArray array];
@@ -1909,6 +2044,16 @@ static void NotifyNewUpdatesImpl(NSDictionary *old,NSDictionary *found,BOOL manu
 
 static void NotifyNewUpdates(NSDictionary *old,NSDictionary *found,BOOL manual){NotifyNewUpdatesImpl(old,found,manual,YES);}
 static BOOL gForceGitHubOnce=NO;
+// 清候选缓存不能连带删 App 忽略/已处理标记（忽略列表会丢）
+static void LCUCClearCandidatesPreservingIgnored(void){
+    NSMutableDictionary *c=[SafeDict(LCUCDetectValue(kCandidates)) mutableCopy];
+    NSMutableDictionary *keep=[NSMutableDictionary dictionary];
+    for(NSString *bid in c){
+        NSDictionary *e=SafeDict(c[bid]);
+        if([e[@"ignored"] boolValue]||[e[@"handled"] boolValue])keep[bid]=e;
+    }
+    if(keep.count)LCUCDetectSet(kCandidates,keep); else LCUCDetectRemove(kCandidates);
+}
 static BOOL gChecking=NO, gPendingForce=NO;
 static void LCUCBGSubmitRequest(void); // 前置声明：全量检测完成后按最新时间重排 BG earliest
 static void CheckUpdatesImpl(BOOL force,NSString *source,void(^done)(void)){
@@ -2117,7 +2262,7 @@ static void CheckUpdatesRetry(BOOL force,NSString *source,void(^done)(void),NSIn
                 else if(done)done();
             });
         }else{
-            if(force)SetProgress(LCUC_L(@"另一进程正在检测，本轮跳过"));
+            if(force){ gForceGitHubOnce=NO; SetProgress(LCUC_L(@"另一进程正在检测，本轮跳过")); }
             if(done)done();
         }
         return;
@@ -2243,7 +2388,7 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
 @property LCUCUpdate *update; @property NSInteger attempt;
 @property UILabel *statusLabel; @property UIProgressView *progress;
 @property NSURLSession *session; @property NSURLSessionDownloadTask *task; @property BOOL handled; @property BOOL cancelled;
-@property BOOL noRetry;
+@property BOOL noRetry; @property BOOL localSamePath;
 @end
 @implementation LCUCDownloadVC
 - (void)viewDidLoad{
@@ -2288,7 +2433,8 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
         NSString *src=[dl hasPrefix:@"file://"]?[NSURL URLWithString:dl].path:dl;
         NSString *dst=DownloadPathForUpdate(self.update);
         NSError *e=nil;
-        if(src&&[src isEqualToString:dst]){ // 同路径不能先删（旧版先删 dst 再 copy，源文件被自己删掉）
+        if(src&&[src isEqualToString:dst]){ // 同路径不能先删；校验失败也不能删用户原始 IPA
+            self.localSamePath=YES;
             [self finishWithFile:[NSURL fileURLWithPath:dst]]; return;
         }
         self.statusLabel.text=LCUC_L(@"正在复制本地 IPA…");
@@ -2378,7 +2524,7 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
     NSString *ipaBid=SafeString(info[@"CFBundleIdentifier"]);
     if(!ipaBid.length||!BidMatches(ipaBid,self.update.bundleId)){
         LCUC_LOG(@"ipa bundleId mismatch: got %@ want %@",ipaBid?:@"(解析失败)",self.update.bundleId);
-        [NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
+        if(!self.localSamePath)[NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
         self.noRetry=YES;
         [self fail:[NSString stringWithFormat:LCUC_L(@"下载的 IPA 与 %@ 不匹配（包内 %@），已取消安装"),
             self.update.appName,ipaBid?:LCUC_L(@"无法解析")]];
@@ -2389,7 +2535,7 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
     if(LCUCDownloadVersionDecision(ipaVer,self.update.latestVersion,installedVer)!=0){
         LCUC_LOG(@"ipa version rejected: pkg %@ installed %@ target %@",
                  ipaVer?:@"(解析失败)",installedVer,self.update.latestVersion);
-        [NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
+        if(!self.localSamePath)[NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
         self.noRetry=YES;
         [self fail:[NSString stringWithFormat:LCUC_L(@"下载的 IPA 版本 %@ 不高于已安装 %@，已取消安装"),
             ipaVer?:LCUC_L(@"无法解析"),installedVer?:@""]];
@@ -3109,14 +3255,581 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
             [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:nil]];
             [self presentViewController:ac animated:YES completion:nil];
         }
-        if(ip.row==3){LCUCDetectRemove(kCandidates);[self reloadBinding];}
+        if(ip.row==3){LCUCClearCandidatesPreservingIgnored();[self reloadBinding];}
     }
 }
 @end
 
+
+
+// ---------- 通用原生卡片列表页（调试/全量日志共用）----------
+static UIImage *LCUCRoundIcon(NSString *symbol,UIColor *color){
+    static NSMutableDictionary *cache; if(!cache)cache=[NSMutableDictionary dictionary];
+    NSString *key=[NSString stringWithFormat:@"%@-%@",symbol,color];
+    if(cache[key])return cache[key];
+    CGSize sz=CGSizeMake(29,29);
+    UIGraphicsBeginImageContextWithOptions(sz,NO,0);
+    UIBezierPath *bg=[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0,0,29,29) cornerRadius:7];
+    [color setFill]; [bg fill];
+    UIImage *sym=[UIImage systemImageNamed:symbol withConfiguration:
+        [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightMedium]];
+    sym=[sym imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    CGSize ss=sym.size; [sym drawInRect:CGRectMake((29-ss.width)/2,(29-ss.height)/2,ss.width,ss.height)];
+    UIImage *img=UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext();
+    if(img)cache[key]=img; return img;
+}
+// 备份/恢复/校验进度卡：iOS 原生风格居中卡片，进度条+百分比+文件/大小+
+// 已用/预计剩余。更新可从后台线程调用，内部节流 150ms 并切主线程；
+// 1 秒定时器让已用时间在钥匙串/校验等无字节进度阶段也持续走。
+@interface LCUCProgressVC : UIViewController
+@property NSString *titleText;
+@property NSDate *startDate;
+@property UILabel *stageLabel, *pctLabel, *detailLabel, *timeLabel, *fileLabel;
+@property UIProgressView *bar;
+@property NSLayoutConstraint *cardWidth;
+@property NSTimer *timer;
+@property double maxFraction, lastETA, lastShownAt;
+@property unsigned long long lastDone, lastTotal, lastFiles, lastTotalFiles;
+@property NSString *lastStage, *lastFile;
+@property BOOL etaActive;
+- (instancetype)initWithTitle:(NSString*)t;
+- (void)updateStage:(NSString*)stage fraction:(double)fraction
+    files:(unsigned long long)files totalFiles:(unsigned long long)totalFiles
+    bytes:(unsigned long long)bytes totalBytes:(unsigned long long)totalBytes
+    current:(NSString*)current eta:(BOOL)eta;
+- (void)finish:(void(^)(void))done;
+@end
+@implementation LCUCProgressVC
+- (instancetype)initWithTitle:(NSString*)t{
+    if((self=[super init])){ _titleText=t; _startDate=NSDate.date; _lastETA=-1;
+        self.modalPresentationStyle=UIModalPresentationOverFullScreen;
+        self.modalTransitionStyle=UIModalTransitionStyleCrossDissolve; }
+    return self;
+}
+- (void)viewDidLoad{ [super viewDidLoad];
+    self.view.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.35];
+    UIView *card=[UIView new]; card.backgroundColor=LCUCCardBackground();
+    card.layer.cornerRadius=20; card.layer.cornerCurve=kCACornerCurveContinuous;
+    card.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:card];
+    UILabel *title=[UILabel new]; title.text=self.titleText;
+    title.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    title.textColor=LCUCColorRowTitle(); title.textAlignment=NSTextAlignmentCenter;
+    self.stageLabel=[UILabel new]; self.stageLabel.font=LCUCFontRowDetail();
+    self.stageLabel.textColor=LCUCColorRowDetail(); self.stageLabel.textAlignment=NSTextAlignmentCenter;
+    self.bar=[[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    self.bar.progressTintColor=UIColor.systemBlueColor;
+    self.bar.trackTintColor=[UIColor.systemGrayColor colorWithAlphaComponent:0.25];
+    // 数字等宽：百分比/文件数/大小/时间变化时文字宽度不跳
+    self.pctLabel=[UILabel new];
+    self.pctLabel.font=[UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+    self.pctLabel.textColor=LCUCColorRowTitle(); self.pctLabel.textAlignment=NSTextAlignmentCenter;
+    self.pctLabel.text=@"0%";
+    self.detailLabel=[UILabel new];
+    self.detailLabel.font=[UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    self.detailLabel.textColor=LCUCColorRowTitle(); self.detailLabel.textAlignment=NSTextAlignmentCenter;
+    self.timeLabel=[UILabel new];
+    self.timeLabel.font=[UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightRegular];
+    self.timeLabel.textColor=LCUCColorRowDetail(); self.timeLabel.textAlignment=NSTextAlignmentCenter;
+    self.fileLabel=[UILabel new]; self.fileLabel.font=[UIFont systemFontOfSize:12];
+    self.fileLabel.textColor=LCUCColorRowDetail(); self.fileLabel.textAlignment=NSTextAlignmentCenter;
+    self.fileLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
+    // 固定窗口：所有标签单行固定行高，长文件名中间截断不撑宽，
+    // 阶段/数字变化不改变卡片尺寸（此前宽度由最长标签决定，一大一小跳）
+    NSArray<UILabel*> *labels=@[title,self.stageLabel,self.pctLabel,
+        self.detailLabel,self.timeLabel,self.fileLabel];
+    NSArray<NSNumber*> *heights=@[@20,@18,@18,@18,@18,@16];
+    for(NSUInteger i=0;i<labels.count;i++){
+        UILabel *l=labels[i];
+        l.numberOfLines=1;
+        if(l!=self.fileLabel)l.lineBreakMode=NSLineBreakByTruncatingTail;
+        l.adjustsFontSizeToFitWidth=YES; l.minimumScaleFactor=0.85;
+        [l setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+            forAxis:UILayoutConstraintAxisHorizontal];
+        [l.heightAnchor constraintEqualToConstant:heights[i].doubleValue].active=YES;
+    }
+    UIStackView *stack=[[UIStackView alloc] initWithArrangedSubviews:
+        @[title,self.stageLabel,self.bar,self.pctLabel,self.detailLabel,self.timeLabel,self.fileLabel]];
+    stack.axis=UILayoutConstraintAxisVertical; stack.spacing=8;
+    stack.translatesAutoresizingMaskIntoConstraints=NO; [card addSubview:stack];
+    // 宽度固定 320（窄屏按屏宽-48 收缩，viewWillLayoutSubviews 里更新），高度固定
+    self.cardWidth=[card.widthAnchor constraintEqualToConstant:320];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        self.cardWidth,
+        [card.heightAnchor constraintEqualToConstant:202],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:20],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-20],
+        [self.bar.heightAnchor constraintEqualToConstant:6]]];
+    __weak typeof(self) ws=self;
+    self.timer=[NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){ [ws refreshTime]; }];
+}
+- (void)viewWillLayoutSubviews{ [super viewWillLayoutSubviews];
+    // 固定宽 320，屏宽不足时留左右各 24 边距收缩，不溢出也不随内容变
+    CGFloat w=MIN(320.0,MAX(0.0,CGRectGetWidth(self.view.bounds)-48.0));
+    if(w>0&&fabs(self.cardWidth.constant-w)>0.5)self.cardWidth.constant=w;
+}
+- (NSString*)durationText:(double)sec{
+    long long h,m,s; LCUCProgressDurationParts(sec,&h,&m,&s);
+    if(h>0)return [NSString stringWithFormat:LCUC_L(@"%lld 小时 %lld 分"),h,m];
+    if(m>0)return [NSString stringWithFormat:LCUC_L(@"%lld 分 %lld 秒"),m,s];
+    return [NSString stringWithFormat:LCUC_L(@"%lld 秒"),s];
+}
+- (void)refreshTime{
+    double elapsed=-self.startDate.timeIntervalSinceNow;
+    if(self.etaActive&&self.lastTotal>0){
+        double eta=LCUCProgressETA(self.lastDone,self.lastTotal,elapsed,self.lastETA);
+        if(eta>=0)self.lastETA=eta;
+        self.timeLabel.text=[NSString stringWithFormat:LCUC_L(@"已用 %@ · 预计剩余 %@"),
+            [self durationText:elapsed],
+            eta>=0?[self durationText:eta]:LCUC_L(@"计算中…")];
+    }else{
+        self.timeLabel.text=[NSString stringWithFormat:LCUC_L(@"已用 %@"),[self durationText:elapsed]];
+    }
+}
+- (void)updateStage:(NSString*)stage fraction:(double)fraction
+    files:(unsigned long long)files totalFiles:(unsigned long long)totalFiles
+    bytes:(unsigned long long)bytes totalBytes:(unsigned long long)totalBytes
+    current:(NSString*)current eta:(BOOL)eta{
+  @synchronized(self){ // 后台拷贝线程与主线程 refreshTime 共用状态，加锁防竞态
+    NSTimeInterval now=NSDate.date.timeIntervalSinceReferenceDate;
+    BOOL stageChanged=stage&&![stage isEqual:self.lastStage];
+    if(!stageChanged&&now-self.lastShownAt<0.15&&fraction<0.99)return; // 节流，别拖慢拷贝
+    self.lastShownAt=now;
+    if(stage)self.lastStage=stage;
+    self.lastDone=bytes; self.lastTotal=totalBytes;
+    self.lastFiles=files; self.lastTotalFiles=totalFiles;
+    self.lastFile=current; self.etaActive=eta;
+    double f=fraction>=0?fraction:LCUCProgressFraction(bytes,totalBytes,NO);
+    if(f<self.maxFraction)f=self.maxFraction; // 不倒退（阶段权重切换也不回跳）
+    if(f>0.99)f=0.99;
+    self.maxFraction=f;
+    __weak typeof(self) ws=self;
+    dispatch_async(dispatch_get_main_queue(),^{
+        if(!ws.viewLoaded)return;
+        if(stage)ws.stageLabel.text=stage;
+        [ws.bar setProgress:(float)ws.maxFraction animated:YES];
+        ws.pctLabel.text=[NSString stringWithFormat:@"%d%%",(int)lround(ws.maxFraction*100)];
+        NSByteCountFormatter *fmt=[NSByteCountFormatter new];
+        fmt.countStyle=NSByteCountFormatterCountStyleFile;
+        if(totalFiles>0||totalBytes>0)
+            ws.detailLabel.text=[NSString stringWithFormat:LCUC_L(@"%llu / %llu 个文件 · %@ / %@"),
+                files,totalFiles,
+                [fmt stringFromByteCount:(long long)bytes],
+                [fmt stringFromByteCount:(long long)totalBytes]];
+        else if(files>0||bytes>0)
+            ws.detailLabel.text=[NSString stringWithFormat:LCUC_L(@"已扫描 %llu 个文件 · %@"),
+                files,[fmt stringFromByteCount:(long long)bytes]];
+        ws.fileLabel.text=current?:@"";
+        [ws refreshTime];
+    });
+  }
+}
+- (void)finish:(void(^)(void))done{
+    dispatch_async(dispatch_get_main_queue(),^{
+        [self.timer invalidate]; self.timer=nil;
+        // 不无条件闪 100%：失败也 finish，假 100% 误导；成功路径进度已到 99%+
+        [self dismissViewControllerAnimated:YES completion:done];
+    });
+}
+@end
+
+@interface LCUCListVC : UITableViewController <UITextFieldDelegate>
+@property NSArray *sections; // [{title,desc,rows:[{icon,color,title,detail,red,chevron,action,switchOn,switchAction,checkOn,field}]}]
+@property NSArray *(^rebuild)(void);
+@end
+
+static NSAttributedString *LCUCGradientText(NSString *text){
+    NSMutableAttributedString *as=[[NSMutableAttributedString alloc] initWithString:text];
+    // 蓝→紫→粉平滑渐变（逐字插值，非五颜六色跳色），深浅色都清晰
+    NSArray *stops=@[UIColor.systemBlueColor,UIColor.systemPurpleColor,UIColor.systemPinkColor];
+    for(NSUInteger i=0;i<as.length;i++){
+        CGFloat t=as.length>1?(CGFloat)i/(as.length-1):0;
+        NSUInteger seg=t<0.5?0:1; CGFloat lt=t<0.5?t*2:(t-0.5)*2;
+        CGFloat r1,g1,b1,a1,r2,g2,b2,a2;
+        [stops[seg] getRed:&r1 green:&g1 blue:&b1 alpha:&a1];
+        [stops[seg+1] getRed:&r2 green:&g2 blue:&b2 alpha:&a2];
+        UIColor *c=[UIColor colorWithRed:r1+(r2-r1)*lt green:g1+(g2-g1)*lt
+                                    blue:b1+(b2-b1)*lt alpha:1];
+        [as addAttribute:NSForegroundColorAttributeName value:c range:NSMakeRange(i,1)];
+    }
+    [as addAttribute:NSFontAttributeName
+        value:[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]
+        range:NSMakeRange(0,as.length)];
+    return as;
+}
+@implementation LCUCListVC
+- (instancetype)init{ return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (void)viewDidLoad{ [super viewDidLoad]; LCUCStyleTable(self.tableView);
+    self.tableView.rowHeight=LCUCRowHeightPlain;
+    self.navigationItem.largeTitleDisplayMode=UINavigationItemLargeTitleDisplayModeNever; }
+- (void)refresh{ if(self.rebuild)self.sections=self.rebuild(); [self.tableView reloadData]; }
+- (void)viewWillAppear:(BOOL)a{ [super viewWillAppear:a]; if(self.rebuild)[self refresh]; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView*)t{ return self.sections.count; }
+- (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{
+    return [self.sections[s][@"rows"] count]; }
+- (UIView*)tableView:(UITableView*)t viewForHeaderInSection:(NSInteger)s{
+    return LCUCSectionHeader(self.sections[s][@"title"],self.sections[s][@"desc"]?:@"",s==0); }
+- (CGFloat)tableView:(UITableView*)t heightForHeaderInSection:(NSInteger)s{
+    return LCUCSectionHeaderHeight(s==0); }
+- (CGFloat)tableView:(UITableView*)t heightForFooterInSection:(NSInteger)s{ return 2; }
+- (UIView*)tableView:(UITableView*)t viewForFooterInSection:(NSInteger)s{ return [UIView new]; }
+- (CGFloat)tableView:(UITableView*)t heightForRowAtIndexPath:(NSIndexPath*)ip{
+    return [self.sections[ip.section][@"rows"][ip.row][@"pair"] boolValue]?64:LCUCRowHeightPlain; }
+- (void)pairTapped:(UIButton*)b{
+    void (^act)(void)=objc_getAssociatedObject(b,"lcucAct"); if(act)act(); }
+- (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)ip{
+    NSDictionary *r=self.sections[ip.section][@"rows"][ip.row];
+    if([r[@"pair"] boolValue]){
+        UITableViewCell *c=[t dequeueReusableCellWithIdentifier:@"pair"]?:
+            [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"pair"];
+        c.backgroundColor=LCUCCardBackground(); c.selectionStyle=UITableViewCellSelectionStyleNone;
+        for(UIView *v in [c.contentView.subviews copy])if(v.tag==77)[v removeFromSuperview];
+        UIButton *l=[UIButton buttonWithType:UIButtonTypeSystem];
+        UIButton *rr=[UIButton buttonWithType:UIButtonTypeSystem];
+        for(UIButton *b in @[l,rr]){
+            b.tag=77; b.translatesAutoresizingMaskIntoConstraints=NO;
+            b.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+            b.layer.cornerRadius=12; b.layer.cornerCurve=kCACornerCurveContinuous;
+            [b addTarget:self action:@selector(pairTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [c.contentView addSubview:b]; }
+        [l setTitle:r[@"leftTitle"] forState:UIControlStateNormal];
+        [l setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        l.backgroundColor=UIColor.systemGreenColor;
+        objc_setAssociatedObject(l,"lcucAct",r[@"leftAction"],OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [rr setTitle:r[@"rightTitle"] forState:UIControlStateNormal];
+        [rr setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        rr.backgroundColor=UIColor.systemRedColor;
+        objc_setAssociatedObject(rr,"lcucAct",r[@"rightAction"],OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [NSLayoutConstraint activateConstraints:@[
+            [l.leadingAnchor constraintEqualToAnchor:c.contentView.leadingAnchor constant:16],
+            [l.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor],
+            [l.heightAnchor constraintEqualToConstant:44],
+            [rr.trailingAnchor constraintEqualToAnchor:c.contentView.trailingAnchor constant:-16],
+            [rr.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor],
+            [rr.heightAnchor constraintEqualToConstant:44],
+            [rr.leadingAnchor constraintEqualToAnchor:l.trailingAnchor constant:12],
+            [rr.widthAnchor constraintEqualToAnchor:l.widthAnchor]]];
+        return c;
+    }
+    UITableViewCell *c=[t dequeueReusableCellWithIdentifier:@"lc"]?:
+        [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"lc"];
+    c.backgroundColor=LCUCCardBackground();
+    c.textLabel.font=LCUCFontRowTitle();
+    c.textLabel.textColor=[r[@"red"] boolValue]?UIColor.systemRedColor:LCUCColorRowTitle();
+    c.textLabel.text=r[@"title"];
+    if([r[@"rainbow"] boolValue]&&r[@"title"]){
+        c.textLabel.attributedText=LCUCGradientText(c.textLabel.text);
+    }
+    c.detailTextLabel.font=LCUCFontRowDetail(); c.detailTextLabel.textColor=LCUCColorRowDetail();
+    c.detailTextLabel.text=r[@"detail"];
+    c.imageView.image=r[@"icon"]?LCUCRoundIcon(r[@"icon"],r[@"color"]?:UIColor.systemBlueColor):nil;
+    c.accessoryType=[r[@"chevron"] boolValue]?UITableViewCellAccessoryDisclosureIndicator:UITableViewCellAccessoryNone;
+    c.selectionStyle=r[@"action"]?UITableViewCellSelectionStyleDefault:UITableViewCellSelectionStyleNone;
+    // 开关/勾选/输入行（排除项与 WebDAV 配置共用，cell 复用先清旧控件）
+    for(UIView *v in [c.contentView.subviews copy])if(v.tag==78)[v removeFromSuperview];
+    c.accessoryView=nil;
+    if(r[@"switchOn"]){
+        UISwitch *sw=[UISwitch new]; sw.on=[r[@"switchOn"] boolValue];
+        objc_setAssociatedObject(sw,"lcucSwAct",r[@"switchAction"],OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [sw addTarget:self action:@selector(listSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        c.accessoryView=sw; c.selectionStyle=UITableViewCellSelectionStyleNone;
+    }else if(r[@"checkOn"]){
+        c.accessoryType=[r[@"checkOn"] boolValue]?UITableViewCellAccessoryCheckmark:UITableViewCellAccessoryNone;
+    }else if(r[@"field"]){
+        NSDictionary *f=r[@"field"];
+        UITextField *tf=[UITextField new]; tf.tag=78;
+        tf.placeholder=f[@"placeholder"]; tf.text=f[@"value"];
+        tf.secureTextEntry=[f[@"secure"] boolValue];
+        tf.keyboardType=[f[@"keyboard"] integerValue];
+        tf.autocapitalizationType=UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType=UITextAutocorrectionTypeNo;
+        tf.font=LCUCFontRowDetail(); tf.textColor=LCUCColorRowTitle();
+        tf.textAlignment=NSTextAlignmentRight; tf.delegate=self;
+        tf.translatesAutoresizingMaskIntoConstraints=NO;
+        objc_setAssociatedObject(tf,"lcucFieldAct",f[@"onChange"],OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [tf addTarget:self action:@selector(listFieldChanged:) forControlEvents:UIControlEventEditingChanged];
+        [c.contentView addSubview:tf];
+        [NSLayoutConstraint activateConstraints:@[
+            [tf.trailingAnchor constraintEqualToAnchor:c.contentView.trailingAnchor constant:-16],
+            [tf.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor],
+            [tf.widthAnchor constraintEqualToConstant:190],
+            [tf.heightAnchor constraintEqualToConstant:36]]];
+        c.selectionStyle=UITableViewCellSelectionStyleNone;
+    }
+    return c;
+}
+- (void)listSwitchChanged:(UISwitch*)sw{
+    [[UIImpactFeedbackGenerator.alloc initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    void (^act)(BOOL)=objc_getAssociatedObject(sw,"lcucSwAct"); if(act)act(sw.on);
+}
+- (void)listFieldChanged:(UITextField*)tf{
+    void (^act)(NSString*)=objc_getAssociatedObject(tf,"lcucFieldAct"); if(act)act(tf.text?:@"");
+}
+- (BOOL)textFieldShouldReturn:(UITextField*)tf{ [tf resignFirstResponder]; return YES; }
+- (void)showFeedback:(NSString*)msg{
+    [[UIImpactFeedbackGenerator.alloc initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    UILabel *lb=[UILabel new]; lb.text=[NSString stringWithFormat:@"  ✓ %@  ",msg?:LCUC_L(@"已执行")];
+    lb.font=[UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; lb.textColor=UIColor.whiteColor;
+    lb.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.78]; lb.textAlignment=NSTextAlignmentCenter;
+    lb.layer.cornerRadius=16; lb.layer.cornerCurve=kCACornerCurveContinuous; lb.clipsToBounds=YES;
+    lb.translatesAutoresizingMaskIntoConstraints=NO; lb.alpha=0;
+    [self.view addSubview:lb];
+    [NSLayoutConstraint activateConstraints:@[
+        [lb.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [lb.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-18],
+        [lb.heightAnchor constraintEqualToConstant:32]]];
+    [UIView animateWithDuration:0.18 animations:^{lb.alpha=1;} completion:^(BOOL f){
+        [UIView animateWithDuration:0.25 delay:1.1 options:0 animations:^{lb.alpha=0;}
+            completion:^(BOOL f2){[lb removeFromSuperview];}];}];
+}
+- (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
+    [t deselectRowAtIndexPath:ip animated:YES];
+    NSDictionary *r=self.sections[ip.section][@"rows"][ip.row];
+    void (^act)(void)=r[@"action"];
+    if(!act)return;
+    act();
+    if(![r[@"chevron"] boolValue])[self showFeedback:r[@"feedback"]];
+    if(self.rebuild)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[self refresh];});
+}
+@end
+
+// 隐藏功能开关：连点版本号5次调试窗开启后，诊断与关于出现本地备份。不公开说明。
+static NSArray *LCUCBackupRoots(void){ // @[名称, 路径]
+    NSMutableArray *roots=[NSMutableArray array];
+    NSString *docs=LCUCDocuments();
+    NSString *home=docs.stringByDeletingLastPathComponent;
+    if(docs.length)[roots addObject:@[@"Documents",docs]];
+    if(home.length){
+        [roots addObject:@[@"Library",[home stringByAppendingPathComponent:@"Library"]]];
+        [roots addObject:@[@"tmp",[home stringByAppendingPathComponent:@"tmp"]]];
+    }
+    for(NSString *gid in @[@"group.com.SideStore.SideStore",@"group.com.kdt.livecontainer"]){
+        NSURL *u=[NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:gid];
+        NSString *g=u.path;
+        if(g.length&&[NSFileManager.defaultManager fileExistsAtPath:g])
+            [roots addObject:@[LCUCBackupGroupRootName(gid),g]];
+    }
+    NSString *group=[NSUserDefaults respondsToSelector:@selector(lcAppGroupPath)]?NSUserDefaults.lcAppGroupPath:nil;
+    if(group.length&&[NSFileManager.defaultManager fileExistsAtPath:group])
+        [roots addObject:@[@"AppGroup-Shared",group]];
+    // 根目录去重（总量真实性）：lcAppGroupPath 可能与某 AppGroup 容器是同一
+    // 目录的别名（/var 与 /private/var、符号链接），只按字符串去重会整份
+    // 重复计数+重复备份。按规范路径与 dev:ino 双重判重，后来根落在已有
+    // 根子树内也丢弃。
+    NSMutableArray *dedup=[NSMutableArray array];
+    NSMutableSet *seenCanon=[NSMutableSet set],*seenInode=[NSMutableSet set];
+    for(NSArray *root in roots){
+        NSString *canon=LCUCBackupCanonLoose(root[1]);
+        struct stat st; NSString *ino=nil;
+        if(stat(((NSString*)root[1]).fileSystemRepresentation,&st)==0)
+            ino=[NSString stringWithFormat:@"%llu:%llu",
+                (unsigned long long)st.st_dev,(unsigned long long)st.st_ino];
+        BOOL dup=[seenCanon containsObject:canon]||(ino&&[seenInode containsObject:ino]);
+        if(!dup)for(NSString *kept in seenCanon)
+            if([canon hasPrefix:[kept stringByAppendingString:@"/"]]){dup=YES;break;}
+        if(dup){ LCUC_LOG(@"backup root %@ duplicate of kept root, skipped (%@)",root[0],canon); continue; }
+        [seenCanon addObject:canon]; if(ino)[seenInode addObject:ino];
+        [dedup addObject:root];
+    }
+    return dedup;
+}
+
+// ---- 备份排除项：缓存/tmp 开关 + 按 App 勾选（默认全关=全量备份）----
+// App 映射：本体 Documents/Applications 或 AppGroup LiveContainer[/Shared]/Applications；
+// 数据容器 Documents/Data/Application/<UUID> 或 AppGroup 对应 Data 目录，
+// 靠 LCContainerInfo.plist 的 appIdentifier 与 LCAppInfo 的 LCDataUUID/containers 对应。
+// 映射不确定只排除本体，UI 标注，不误排别的 App 数据。钥匙串/设置/账户不在选项内。
+static BOOL LCUCExcludeCacheOn(void){return [UD() boolForKey:@"LCUC.backupExcludeCache"];}
+static BOOL LCUCExcludeTmpOn(void){return [UD() boolForKey:@"LCUC.backupExcludeTmp"];}
+static NSArray *LCUCExcludedBundleIds(void){
+    id v=[UD() objectForKey:@"LCUC.backupExcludeApps"];
+    return [v isKindOfClass:NSArray.class]?v:@[];
+}
+static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,dataConfirmed}]
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSArray *roots=LCUCBackupRoots();
+    // 先扫数据容器：appIdentifier/UUID -> prefix+path
+    NSMutableDictionary *dataByBid=[NSMutableDictionary dictionary];
+    NSMutableDictionary *dataByUUID=[NSMutableDictionary dictionary];
+    for(NSArray *root in roots){
+        NSArray *dataDirs=nil;
+        if([root[0] isEqual:@"Documents"])dataDirs=@[@"Data/Application"];
+        else if([root[0] hasPrefix:@"AppGroup"])
+            dataDirs=@[@"LiveContainer/Data/Application",@"LiveContainer/Shared/Data",@"Shared/Data"];
+        for(NSString *dd in dataDirs){
+            NSString *dir=[root[1] stringByAppendingPathComponent:dd];
+            for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]?:@[]){
+                NSString *path=[dir stringByAppendingPathComponent:name];
+                BOOL isDir=NO; if(![fm fileExistsAtPath:path isDirectory:&isDir]||!isDir)continue;
+                NSDictionary *ci=[NSDictionary dictionaryWithContentsOfFile:
+                    [path stringByAppendingPathComponent:@"LCContainerInfo.plist"]];
+                NSDictionary *item=@{@"prefix":[NSString stringWithFormat:@"%@/%@/%@",root[0],dd,name],
+                                     @"path":path};
+                dataByUUID[name]=item;
+                NSString *aid=SafeString(ci[@"appIdentifier"]);
+                if(aid.length){
+                    if(!dataByBid[aid])dataByBid[aid]=[NSMutableArray array];
+                    [dataByBid[aid] addObject:item];
+                }
+            }
+        }
+    }
+    NSMutableDictionary *byBid=[NSMutableDictionary dictionary];
+    NSMutableArray *order=[NSMutableArray array];
+    for(NSArray *root in roots){
+        NSArray *appDirs=nil;
+        if([root[0] isEqual:@"Documents"])appDirs=@[@"Applications"];
+        else if([root[0] hasPrefix:@"AppGroup"])
+            appDirs=@[@"LiveContainer/Applications",@"LiveContainer/Shared/Applications",@"Shared/Applications"];
+        for(NSString *ad in appDirs){
+            NSString *dir=[root[1] stringByAppendingPathComponent:ad];
+            for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]?:@[]){
+                if(![name hasSuffix:@".app"])continue;
+                NSString *appPath=[dir stringByAppendingPathComponent:name];
+                NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:
+                    [appPath stringByAppendingPathComponent:@"Info.plist"]];
+                NSDictionary *lcInfo=[NSDictionary dictionaryWithContentsOfFile:
+                    [appPath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+                NSString *bid=SafeString(lcInfo[@"LCOrignalBundleIdentifier"])
+                    ?:SafeString(info[@"LCOrignalBundleIdentifier"])?:SafeString(info[@"CFBundleIdentifier"]);
+                if(!bid.length)continue;
+                NSString *cfBid=SafeString(info[@"CFBundleIdentifier"]);
+                NSMutableDictionary *entry=byBid[bid];
+                if(!entry){
+                    entry=[@{@"bundleId":bid,
+                        @"name":SafeString(info[@"CFBundleDisplayName"])?:SafeString(info[@"CFBundleName"])
+                            ?:[name stringByDeletingPathExtension],
+                        @"prefixes":[NSMutableArray array],@"paths":[NSMutableArray array],
+                        @"dataConfirmed":@NO} mutableCopy];
+                    byBid[bid]=entry; [order addObject:entry];
+                }
+                NSString *prefix=[NSString stringWithFormat:@"%@/%@/%@",root[0],ad,name];
+                if(![entry[@"prefixes"] containsObject:prefix]){
+                    [entry[@"prefixes"] addObject:prefix]; [entry[@"paths"] addObject:appPath];
+                }
+                NSMutableArray *dataItems=[NSMutableArray array];
+                for(NSString *k in @[bid,cfBid?:@""])if(dataByBid[k])[dataItems addObjectsFromArray:dataByBid[k]];
+                NSMutableSet *uuids=[NSMutableSet set];
+                if(SafeString(lcInfo[@"LCDataUUID"]))[uuids addObject:lcInfo[@"LCDataUUID"]];
+                for(id c in [lcInfo[@"containers"] isKindOfClass:NSArray.class]?lcInfo[@"containers"]:@[]){
+                    if([c isKindOfClass:NSString.class])[uuids addObject:c];
+                    else if([c isKindOfClass:NSDictionary.class]){
+                        if(SafeString(c[@"folderName"]))[uuids addObject:c[@"folderName"]];
+                        if(SafeString(c[@"uuid"]))[uuids addObject:c[@"uuid"]];
+                    }
+                }
+                for(NSString *u in uuids)if(dataByUUID[u])[dataItems addObject:dataByUUID[u]];
+                for(NSDictionary *item in dataItems){
+                    if(![entry[@"prefixes"] containsObject:item[@"prefix"]]){
+                        [entry[@"prefixes"] addObject:item[@"prefix"]];
+                        [entry[@"paths"] addObject:item[@"path"]];
+                    }
+                    entry[@"dataConfirmed"]=@YES;
+                }
+            }
+        }
+    }
+    [order sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){
+        return [a[@"name"] localizedCompare:b[@"name"]]; }];
+    return order;
+}
+// 当前排除设置解析成核心口径（备份/预扫描共用）；无排除返回 nil
+static NSDictionary *LCUCBackupCurrentExclusions(void){
+    NSArray *bids=LCUCExcludedBundleIds();
+    if(!LCUCExcludeCacheOn()&&!LCUCExcludeTmpOn()&&!bids.count)return nil;
+    NSMutableArray *prefixes=[NSMutableArray array],*apps=[NSMutableArray array];
+    if(bids.count)for(NSDictionary *e in LCUCBackupAppEntries())
+        if([bids containsObject:e[@"bundleId"]]){
+            [prefixes addObjectsFromArray:e[@"prefixes"]];
+            [apps addObject:@{@"bundleId":e[@"bundleId"],@"name":e[@"name"],
+                @"dataConfirmed":e[@"dataConfirmed"]}];
+        }
+    return @{@"cache":@(LCUCExcludeCacheOn()),@"tmp":@(LCUCExcludeTmpOn()),
+             @"prefixes":prefixes,@"apps":apps};
+}
+static NSString *LCUCExclusionSummary(NSDictionary *manifest){
+    NSDictionary *ex=[manifest[@"exclusions"] isKindOfClass:NSDictionary.class]
+        ?manifest[@"exclusions"]:nil;
+    if(!ex)return nil;
+    NSMutableArray *parts=[NSMutableArray array];
+    if([ex[@"cache"] boolValue])[parts addObject:LCUC_L(@"缓存")];
+    if([ex[@"tmp"] boolValue])[parts addObject:LCUC_L(@"临时文件")];
+    for(NSDictionary *a in [ex[@"apps"] isKindOfClass:NSArray.class]?ex[@"apps"]:@[])
+        [parts addObject:a[@"name"]?:a[@"bundleId"]?:@"App"];
+    if(!parts.count)return nil;
+    return [NSString stringWithFormat:LCUC_L(@"\n该备份排除了：%@（恢复时这些内容保留现状，不会被删）。"),
+        [parts componentsJoinedByString:@"、"]];
+}
+// ---- WebDAV 配置：地址/用户名/文件夹存偏好，密码存钥匙串不落明文 ----
+static NSString *LCUCWebDAVPassword(BOOL write,NSString *value){
+    NSDictionary *q=@{(id)kSecClass:(id)kSecClassGenericPassword,
+        (id)kSecAttrService:@"com.githubdulong.LCUpdateChecker.webdav",
+        (id)kSecAttrAccount:@"webdav"};
+    if(write){
+        SecItemDelete((CFDictionaryRef)q);
+        if(!value.length)return nil;
+        NSMutableDictionary *add=[q mutableCopy];
+        add[(id)kSecValueData]=[value dataUsingEncoding:NSUTF8StringEncoding];
+        add[(id)kSecAttrAccessible]=(id)kSecAttrAccessibleAfterFirstUnlock;
+        SecItemAdd((CFDictionaryRef)add,NULL);
+        return value;
+    }
+    NSMutableDictionary *get=[q mutableCopy];
+    get[(id)kSecReturnData]=@YES; get[(id)kSecMatchLimit]=(id)kSecMatchLimitOne;
+    CFTypeRef out=NULL;
+    if(SecItemCopyMatching((CFDictionaryRef)get,&out)!=errSecSuccess||!out)return nil;
+    NSString *s=[[NSString alloc] initWithData:(__bridge_transfer NSData*)out
+        encoding:NSUTF8StringEncoding];
+    return s;
+}
+static NSDictionary *LCUCWebDAVConfig(void){
+    return @{@"url":[UD() stringForKey:@"LCUC.webdavURL"]?:@"",
+             @"username":[UD() stringForKey:@"LCUC.webdavUser"]?:@"",
+             @"password":LCUCWebDAVPassword(NO,nil)?:@"",
+             @"folder":[UD() stringForKey:@"LCUC.webdavFolder"]?:@"LCUpdateChecker"};
+}
+static BOOL LCUCWebDAVConfigured(void){
+    return [[UD() stringForKey:@"LCUC.webdavURL"] length]>0;
+}
+
+// 恢复后把偏好文件同步进 cfprefsd：只换 plist 文件的话，cfprefsd 内存里
+// 缓存的旧值（重装后的默认设置）可能在退出/重开时写回覆盖恢复结果。
+// 只同步宿主 Library 与 AppGroup 的偏好（guest 偏好在其数据容器里，
+// guest 没运行时文件即真相）；逐键 setObject 只覆盖不删键，避免误删系统键。
+static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当前路径]
+    NSUInteger synced=0;
+    for(NSArray *root in restoredRoots){
+        if([root[0] isEqual:@"tmp"])continue;
+        NSString *prefDir=[root[1] stringByAppendingPathComponent:@"Library/Preferences"];
+        for(NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:prefDir error:nil]?:@[]){
+            if(![f hasSuffix:@".plist"])continue;
+            NSString *suite=[f stringByDeletingPathExtension];
+            NSDictionary *vals=[NSDictionary dictionaryWithContentsOfFile:
+                [prefDir stringByAppendingPathComponent:f]];
+            if(![vals isKindOfClass:NSDictionary.class]||!vals.count)continue;
+            NSUserDefaults *defs=[suite isEqual:NSBundle.mainBundle.bundleIdentifier]
+                ? NSUserDefaults.standardUserDefaults
+                : [[NSUserDefaults alloc] initWithSuiteName:suite];
+            if(!defs)continue;
+            for(NSString *k in vals){
+                @try{ [defs setObject:vals[k] forKey:k]; }@catch(NSException *e){}
+            }
+            [defs synchronize]; synced++;
+        }
+    }
+    return synced;
+}
+
 // ---------- 设置页 ----------
-@interface LCUCSettingsVC : UITableViewController <UITextFieldDelegate>
+@interface LCUCSettingsVC : UITableViewController <UITextFieldDelegate,UIDocumentPickerDelegate>
+@property NSInteger backupMode; // 1备份选目录 2恢复选备份
 @property NSString *notifStatus;
+@property void (^backupFinishHook)(BOOL ok,NSString *dest,NSString *msg,id prog); // WebDAV 上传接力
+@property NSString *pendingTempCleanup; // WebDAV 下载临时包，校验/恢复后清理
+@property id webdavClient; // 强引用防回调前释放
 @property NSArray *cachedItems;
 @property NSMutableDictionary *headerCache;
 @property BOOL pendingReload;
@@ -3344,7 +4057,9 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
         case 2: ui=@[@1]; break;                            // 摇一摇：无多余项
         default: ui=@[@1,@16,@18,@19,@20,@21]; break; // 探头间隔滑杆：最左不探头，1~30 秒
     }
-    NSArray *diag=gSafeMode?@[@22,@24,@100,@101,@102,@103]:@[@22,@100,@101,@102,@103];
+    NSMutableArray *diagM=[NSMutableArray arrayWithArray:gSafeMode?@[@22,@24,@100,@101,@102,@103]:@[@22,@100,@101,@102,@103]];
+    if(LCUCHiddenOn())[diagM insertObject:@31 atIndex:1];
+    NSArray *diag=diagM;
     // 恢复默认单独一张卡：诊断卡下、本体更新卡上
     return self.cachedItems=@[@[@0,@15],@[],@[@3,@4,@5,@23,@8,@11,@10],@[@6,@7,@9],
              ui,@[@12,@13],@[@14],@[@30],diag];
@@ -3396,9 +4111,14 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
     c.textLabel.numberOfLines=1; c.textLabel.lineBreakMode=NSLineBreakByTruncatingTail;
     c.detailTextLabel.numberOfLines=1; c.detailTextLabel.lineBreakMode=NSLineBreakByTruncatingTail;
     c.selectionStyle=UITableViewCellSelectionStyleDefault;
+    [[c.contentView viewWithTag:79] setHidden:YES];
     if(item>=0&&item<100){
-        static NSArray *titles; static NSInteger titlesLang=-1; if(!titles||titlesLang!=LCUCLanguage()){titlesLang=LCUCLanguage();titles=@[LCUC_L(@"启用更新检测"),LCUC_L(@"触发方式"),LCUC_L(@"触发指数"),LCUC_L(@"检测间隔"),LCUC_L(@"检测范围"),LCUC_L(@"本地检测（IPA/本地源）"),@"GitHub Token",LCUC_L(@"验证 Token / 额度"),LCUC_L(@"源管理"),LCUC_L(@"GitHub 绑定"),LCUC_L(@"忽略列表"),LCUC_L(@"红点样式"),LCUC_L(@"更新通知"),LCUC_L(@"测试通知"),LCUC_L(@"诊断信息"),LCUC_L(@"立即检测"),LCUC_L(@"宠物形象"),LCUC_L(@"自定义形象地址"),LCUC_L(@"桌面宠物大小"),LCUC_L(@"靠边后透明度"),LCUC_L(@"靠边隐藏延迟"),LCUC_L(@"探头间隔"),LCUC_L(@"检查本体更新"),LCUC_L(@"内置大源聚合"),LCUC_L(@"退出安全模式"),@"",@"",@"",LCUC_L(@"语言"),LCUC_L(@"显示模式"),LCUC_L(@"恢复默认设置")];}
+        static NSArray *titles; static NSInteger titlesLang=-1; if(!titles||titlesLang!=LCUCLanguage()){titlesLang=LCUCLanguage();titles=@[LCUC_L(@"启用更新检测"),LCUC_L(@"触发方式"),LCUC_L(@"触发指数"),LCUC_L(@"检测间隔"),LCUC_L(@"检测范围"),LCUC_L(@"本地检测（IPA/本地源）"),@"GitHub Token",LCUC_L(@"验证 Token / 额度"),LCUC_L(@"源管理"),LCUC_L(@"GitHub 绑定"),LCUC_L(@"忽略列表"),LCUC_L(@"红点样式"),LCUC_L(@"更新通知"),LCUC_L(@"测试通知"),LCUC_L(@"诊断信息"),LCUC_L(@"立即检测"),LCUC_L(@"宠物形象"),LCUC_L(@"自定义形象地址"),LCUC_L(@"桌面宠物大小"),LCUC_L(@"靠边后透明度"),LCUC_L(@"靠边隐藏延迟"),LCUC_L(@"探头间隔"),LCUC_L(@"检查本体更新"),LCUC_L(@"内置大源聚合"),LCUC_L(@"退出安全模式"),@"",@"",@"",LCUC_L(@"语言"),LCUC_L(@"显示模式"),LCUC_L(@"恢复默认设置"),LCUC_L(@"SideStore+LiveContainer 备份")];}
+        c.textLabel.attributedText=nil;
         c.textLabel.text=item<(NSInteger)titles.count?titles[item]:@"";
+        if(item==31&&c.textLabel.text.length){ // 隐藏开启后外层备份入口彩色渐变，与调试页一致
+            c.textLabel.attributedText=LCUCGradientText(c.textLabel.text);
+        }
         if(item==0){UISwitch *sw=[oldAcc isKindOfClass:UISwitch.class]?(UISwitch*)oldAcc:[UISwitch new];[sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];sw.on=Enabled();[sw addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged];c.accessoryView=sw;}
         if(item==1)c.detailTextLabel.text=@[LCUC_L(@"多指点按"),LCUC_L(@"多指长按"),LCUC_L(@"摇一摇"),LCUC_L(@"桌面宠物")][MIN(TriggerType(),3)];
         if(item==2)c.detailTextLabel.text=[NSString stringWithFormat:LCUC_L(@"%ld 指"),(long)TriggerFingers()];
@@ -3458,7 +4178,7 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
             else if(gSelfChecked)c.detailTextLabel.text=LCUC_L(@"已是最新");
             else c.detailTextLabel.text=LCUC_VERSION;
         }
-        static NSSet *disc; if(!disc)disc=[NSSet setWithArray:@[@1,@2,@3,@6,@7,@8,@9,@10,@13,@14,@16,@22,@30]]; if([disc containsObject:@(item)])
+        static NSSet *disc; if(!disc)disc=[NSSet setWithArray:@[@1,@2,@3,@6,@7,@8,@9,@10,@13,@14,@16,@22,@30,@31]]; if([disc containsObject:@(item)])
             c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
         if(item==15)c.textLabel.font=LCUCFontRowTitleMedium();
         if(item==30)c.textLabel.textColor=UIColor.systemRedColor; // 单独红卡红字，不带图标
@@ -3500,9 +4220,36 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
                         [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:next]],(long)IntervalHours()];
             }
         }else{ c.textLabel.text=[NSString stringWithFormat:@"LCUpdateChecker %@",LCUC_VERSION];
-            c.selectionStyle=UITableViewCellSelectionStyleDefault; } // 连点5次开调试窗（仅测试）
+            c.selectionStyle=UITableViewCellSelectionStyleDefault;
+            // 右侧 © MuTu 单点跳仓库；左侧版本号行连点 5 次仍进调试，互不干扰
+            UIButton *copyBtn=[c.contentView viewWithTag:79];
+            if(!copyBtn){
+                copyBtn=[UIButton buttonWithType:UIButtonTypeSystem]; copyBtn.tag=79;
+                [copyBtn setTitle:@"© MuTu ↗" forState:UIControlStateNormal];
+                copyBtn.titleLabel.font=LCUCFontRowDetail();
+                [copyBtn setTitleColor:[UIColor colorWithDynamicProvider:^UIColor*(UITraitCollection *tc){
+                    // 比版本号次要灰略深一档，深浅色都成立，不抢眼
+                    return tc.userInterfaceStyle==UIUserInterfaceStyleDark
+                        ?[UIColor colorWithWhite:0.78 alpha:1]
+                        :[UIColor colorWithWhite:0.32 alpha:1];
+                }] forState:UIControlStateNormal];
+                [copyBtn addTarget:self action:@selector(openRepoPage)
+                    forControlEvents:UIControlEventTouchUpInside];
+                copyBtn.translatesAutoresizingMaskIntoConstraints=NO;
+                [c.contentView addSubview:copyBtn];
+                [NSLayoutConstraint activateConstraints:@[
+                    [copyBtn.trailingAnchor constraintEqualToAnchor:c.contentView.trailingAnchor constant:-16],
+                    [copyBtn.centerYAnchor constraintEqualToAnchor:c.contentView.centerYAnchor]]];
+            }
+            copyBtn.hidden=NO;
+        } // 连点5次开调试窗（仅测试）
     }
     return c;
+}
+- (void)openRepoPage{
+    [[UIApplication sharedApplication]
+        openURL:[NSURL URLWithString:@"https://github.com/githubdulong/LCUpdateChecker"]
+        options:@{} completionHandler:nil];
 }
 - (NSString*)floatParamText:(NSInteger)row{
     if(row==18)return [NSString stringWithFormat:@"%ld",(long)lround(FloatSize())];
@@ -3657,43 +4404,1134 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
     }]];
     [self presentViewController:ac animated:YES completion:nil];
 }
-- (void)showTestDebugWindow{ // 仅测试，发布前整段移除
+- (NSArray*)debugSections{
     BOOL armed=LCUCTestForceBGArmed();
-    NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"MM-dd HH:mm:ss";
+    NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"MM-dd HH:mm";
     NSTimeInterval lastBG=LCUCDetectDouble(@"LCUC.lastBGCheck");
-    NSTimeInterval lastAtt=LCUCDetectDouble(@"LCUC.lastBGAttempt");
-    NSString *lastLine=lastBG>0?[NSString stringWithFormat:LCUC_L(@"最近后台检测成功：%@"),
-        [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:lastBG]]]
-        :LCUC_L(@"最近后台检测成功：尚无");
-    if(lastAtt>lastBG)lastLine=[lastLine stringByAppendingFormat:@"\n%@",
-        [NSString stringWithFormat:LCUC_L(@"最近后台检测放弃：%@"),
-            [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:lastAtt]]]];
-    // 日志关键行：只取本次日志尾部 bg/refresh 相关最后 4 行
-    NSString *logPath=[LCUCPluginRoot(LCUCDocuments()) stringByAppendingPathComponent:@"logs/LCUC.log"];
-    NSString *logText=[NSString stringWithContentsOfFile:logPath encoding:NSUTF8StringEncoding error:nil]?:@"";
-    NSMutableArray *keyLines=[NSMutableArray array];
-    for(NSString *line in [logText componentsSeparatedByString:@"\n"])
-        if([line containsString:@"bg "]||[line containsString:@"refresh "])[keyLines addObject:line];
-    if(keyLines.count>4)[keyLines removeObjectsInRange:NSMakeRange(0,keyLines.count-4)];
-    NSString *msg=[NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%@%@",
-        armed?LCUC_L(@"强制后台检测：已武装，下次刷新后检测"):LCUC_L(@"强制后台检测：未武装"),
-        LCUCBGHooksInstalled()?LCUC_L(@"刷新钩子：已安装"):LCUC_L(@"刷新钩子：未安装（降级 BG+前台）"),
-        [NSString stringWithFormat:@"%@\nBG detail: %@",
-            LCUCBGSchedulerRegistered()?LCUC_L(@"BG 后台任务：已注册"):LCUC_L(@"BG 后台任务：未注册"),
-            LCUCBGRegisterDetail()],
-        [NSString stringWithFormat:LCUC_L(@"检测间隔：%ld 小时"),(long)IntervalHours()],
-        lastLine,
-        keyLines.count?[NSString stringWithFormat:@"\n\n%@",[keyLines componentsJoinedByString:@"\n"]]:@""];
-    UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"调试（测试）")
+    unsigned long long fullSize=0;
+    for(NSString *n in @[@"full.log",@"full.1.log"]){
+        NSDictionary *at=[NSFileManager.defaultManager attributesOfItemAtPath:
+            [LCUCFullLogDir() stringByAppendingPathComponent:n] error:nil];
+        fullSize+=[at[NSFileSize] unsignedLongLongValue]; }
+    __weak typeof(self) ws=self;
+    NSMutableArray *statusRows=[NSMutableArray arrayWithArray:@[
+        @{@"icon":@"arrow.down.circle",@"color":UIColor.systemOrangeColor,@"title":LCUC_L(@"可更新 / 待确定"),
+          @"detail":[NSString stringWithFormat:@"%lu / %ld",(unsigned long)gUpdates.count,(long)LCUCPendingCountNow()]},
+        @{@"icon":@"square.grid.2x2",@"color":UIColor.systemIndigoColor,@"title":LCUC_L(@"已安装 / 源 / 绑定"),
+          @"detail":[NSString stringWithFormat:@"%lu / %lu / %lu",
+            (unsigned long)gInstalledCache.count,(unsigned long)AllSourceURLsImpl(NO).count,
+            (unsigned long)SafeDict(LCUCDetectValue(kBindings)).count]},
+        @{@"icon":@"moon",@"color":UIColor.systemGrayColor,@"title":LCUC_L(@"后台检测"),
+          @"detail":LCUCBGSchedulerRegistered()
+            ? (lastBG>0?[NSString stringWithFormat:@"%@ · %@",LCUC_L(@"已注册"),
+                [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:lastBG]]]:LCUC_L(@"已注册"))
+            : LCUC_L(@"未注册")},
+    ]];
+    if(gSafeMode)[statusRows addObject:
+        @{@"icon":@"shield",@"color":UIColor.systemRedColor,@"title":LCUC_L(@"安全模式"),
+          @"detail":LCUC_L(@"开")}];
+    NSDictionary *status=@{@"title":LCUC_L(@"状态"),
+        @"desc":[NSString stringWithFormat:@"v%@",LCUC_VERSION],@"rows":statusRows};
+    NSDictionary *ops=@{@"title":LCUC_L(@"操作"),@"desc":@"",@"rows":@[
+        @{@"icon":@"wrench.and.screwdriver",@"color":UIColor.systemOrangeColor,
+          @"title":armed?LCUC_L(@"取消调试"):LCUC_L(@"下次刷新后强制后台检测"),
+          @"detail":armed?LCUC_L(@"开"):LCUC_L(@"关"),
+          @"feedback":armed?LCUC_L(@"已取消"):LCUC_L(@"调试已开启"),
+          @"action":^{ BOOL now=!LCUCTestForceBGArmed(); LCUCTestForceBGSetArmed(now);
+              LCUC_LOG(@"test force bg check debug=%d (debug window)",now); }},
+        @{@"icon":@"magnifyingglass",@"color":UIColor.systemBlueColor,@"title":LCUC_L(@"立即全量检测"),
+          @"feedback":LCUC_L(@"检测中…"),
+          @"action":^{ LCUC_LOG(@"debug manual full check");
+              CheckUpdates(YES,@"手动",^{ [ws reload]; }); }},
+        @{@"icon":@"arrow.down.circle",@"color":UIColor.systemGreenColor,@"title":LCUC_L(@"检查本体更新"),
+          @"feedback":LCUC_L(@"检查中…"),
+          @"action":^{ LCUC_LOG(@"debug self update check"); CheckSelfUpdate(^{ [ws reload]; }); }},
+        @{@"icon":@"bell.badge",@"color":UIColor.systemRedColor,@"title":LCUC_L(@"刷新红点/角标"),
+          @"feedback":LCUC_L(@"已刷新"),
+          @"action":^{ LCUC_LOG(@"debug refresh badges");
+              RefreshAllBanners(); ScanForBadges(); SyncAppBadge(); }},
+        @{@"icon":@"pawprint",@"color":UIColor.systemPinkColor,@"title":LCUC_L(@"重装宠物/手势"),
+          @"feedback":LCUC_L(@"已重装"),
+          @"action":^{ LCUC_LOG(@"debug reinstall pet/gesture");
+              id mgr=[NSClassFromString(@"LCUCManager") performSelector:@selector(shared)];
+              if([mgr respondsToSelector:@selector(installGesture)])
+                  [mgr performSelector:@selector(installGesture)];
+              if([mgr respondsToSelector:@selector(refreshFloatState)])
+                  [mgr performSelector:@selector(refreshFloatState)]; }},
+        @{@"icon":@"trash",@"color":UIColor.systemGrayColor,@"title":LCUC_L(@"清除缓存"),
+          @"feedback":LCUC_L(@"已清除"),
+          @"action":^{ LCUC_LOG(@"debug clear caches");
+              LCUCClearCandidatesPreservingIgnored(); LCUCDetectRemove(kCachedUpdates);
+              gUpdates=[NSMutableDictionary dictionary];
+              @synchronized(NSNumber.class){ gInstalledCache=nil; gInstalledCacheAt=nil; }
+              SyncAppBadge(); RefreshAllBanners(); [ws reload]; }},
+    ]};
+    NSDictionary *logs=@{@"title":LCUC_L(@"日志与隐藏"),@"desc":@"",@"rows":@[
+        @{@"icon":@"doc.text.magnifyingglass",@"color":UIColor.systemIndigoColor,@"title":LCUC_L(@"全量日志"),
+          @"detail":[NSString stringWithFormat:@"%llu KB",fullSize/1024],
+          @"chevron":@YES,@"action":^{ [ws showFullLogOptions]; }},
+        @{@"icon":LCUCHiddenOn()?@"eye":@"eye.slash",@"color":UIColor.systemPurpleColor,
+          @"title":LCUC_L(@"隐藏功能"),@"rainbow":@(LCUCHiddenOn()),
+          @"detail":LCUCHiddenOn()?LCUC_L(@"开"):LCUC_L(@"关"),
+          @"feedback":LCUCHiddenOn()?LCUC_L(@"隐藏功能已关"):LCUC_L(@"隐藏功能已开"),
+          @"action":^{ LCUCHiddenSetOn(!LCUCHiddenOn());
+              LCUC_LOG(@"debug hidden features=%d (session only)",LCUCHiddenOn());
+              [ws reload]; }},
+    ]};
+    return @[status,ops,logs];
+}
+- (void)showTestDebugWindow{
+    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"调试");
+    __weak typeof(self) ws=self;
+    vc.rebuild=^{ return [ws debugSections]; };
+    vc.sections=[self debugSections];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+// 全量日志：查看/复制/导出，各可选脱敏或不脱敏。生成放后台（快照扫描+读文件），完成回主线程。
+- (void)withFullLogText:(BOOL)redacted done:(void(^)(NSString *))done{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        LCUCFullLogSync();
+        NSString *t=LCUCFullLogExportText(redacted);
+        dispatch_async(dispatch_get_main_queue(),^{ if(done)done(t); });
+    });
+}
+
+- (NSArray*)backupSections{
+    __weak typeof(self) ws=self;
+    NSUInteger exclCount=(LCUCExcludeCacheOn()?1:0)+(LCUCExcludeTmpOn()?1:0)
+        +LCUCExcludedBundleIds().count;
+    NSString *davDetail=LCUCWebDAVConfigured()
+        ?([NSURL URLWithString:[UD() stringForKey:@"LCUC.webdavURL"]].host?:LCUC_L(@"已配置"))
+        :LCUC_L(@"未配置");
+    NSMutableArray *rows=[NSMutableArray arrayWithObjects:
+        @{@"pair":@YES,@"leftTitle":LCUC_L(@"立即备份"),@"rightTitle":LCUC_L(@"恢复备份"),
+          @"leftAction":^{ ws.backupMode=1; [ws pickBackupFolder]; },
+          @"rightAction":^{ ws.backupMode=2; [ws pickBackupFolder]; }},
+        @{@"icon":@"checkmark.shield",@"color":UIColor.systemPurpleColor,
+          @"title":LCUC_L(@"校验备份"),@"detail":LCUC_L(@"只校验，不恢复"),@"chevron":@YES,
+          @"action":^{ ws.backupMode=3; [ws pickBackupFolder]; }},nil];
+    if(LCUCBackupLoadCheckpoint())
+        [rows addObject:@{@"icon":@"arrow.clockwise",@"color":UIColor.systemGreenColor,
+            @"title":LCUC_L(@"继续未完成备份"),@"detail":LCUC_L(@"断点续备，不从头来"),
+            @"chevron":@YES,@"action":^{
+                NSDictionary *cp=LCUCBackupLoadCheckpoint();
+                if(cp)[ws runBackupTo:cp[@"folder"] scoped:nil scopedOn:NO
+                         overwriteOld:cp[@"oldPaths"] resume:cp];
+            }}];
+    [rows addObject:@{@"icon":@"minus.circle",@"color":UIColor.systemOrangeColor,
+          @"title":LCUC_L(@"排除项"),
+          @"detail":exclCount?[NSString stringWithFormat:LCUC_L(@"已排除 %lu 项"),(unsigned long)exclCount]
+                             :LCUC_L(@"未排除"),
+          @"chevron":@YES,@"action":^{ [ws showBackupExclusions]; }}];
+    [rows addObject:@{@"icon":@"cloud",@"color":UIColor.systemBlueColor,
+          @"title":@"WebDAV",@"detail":davDetail,@"chevron":@YES,
+          @"action":^{ [ws showWebDAVOptions]; }}];
+    return @[
+      @{@"title":LCUC_L(@"备份与恢复"),
+        @"desc":LCUC_L(@"含账户与证书私钥，勿外传；备份前关闭多任务里的 App。可切后台，系统暂停后会自动续备。"),
+        @"rows":rows},
+      @{@"title":@"SMB",@"desc":LCUC_L(@"在「文件」App 连接 SMB 服务器后，备份选位置时选它的文件夹即可。"),
+        @"rows":@[]}];
+}
+- (void)showBackupOptions{
+    __weak typeof(self) ws=self;
+    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"SideStore+LiveContainer 备份");
+    vc.rebuild=^{ return [ws backupSections]; };
+    vc.sections=[self backupSections];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+// 排除项页：缓存/tmp 开关 + 按 App 勾选（大小异步算）
+- (void)showBackupExclusions{
+    __weak typeof(self) ws=self;
+    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"排除项");
+    __block NSArray *entries=nil;
+    __block NSMutableDictionary *sizes=[NSMutableDictionary dictionary];
+    vc.rebuild=^NSArray*{
+        NSMutableArray *rows=[NSMutableArray arrayWithObjects:
+          @{@"icon":@"trash",@"color":UIColor.systemOrangeColor,@"title":LCUC_L(@"缓存"),
+            @"detail":LCUC_L(@"Library/Caches 等可再生缓存"),@"switchOn":@(LCUCExcludeCacheOn()),
+            @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeCache"];
+                [UD() synchronize]; }},
+          @{@"icon":@"clock",@"color":UIColor.systemGrayColor,@"title":LCUC_L(@"临时文件 tmp"),
+            @"detail":LCUC_L(@"tmp 目录"),@"switchOn":@(LCUCExcludeTmpOn()),
+            @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeTmp"];
+                [UD() synchronize]; }},nil];
+        NSArray *excluded=LCUCExcludedBundleIds();
+        NSMutableArray *appRows=[NSMutableArray array];
+        if(!entries){
+            [appRows addObject:@{@"title":LCUC_L(@"正在计算 App 大小…")}];
+        }else for(NSDictionary *e in entries){
+            NSString *bid=e[@"bundleId"];
+            NSNumber *sz=sizes[bid];
+            NSString *detail=sz?[[NSByteCountFormatter new] stringFromByteCount:sz.longLongValue]
+                                :LCUC_L(@"计算中…");
+            if(![e[@"dataConfirmed"] boolValue])
+                detail=[detail stringByAppendingString:LCUC_L(@" · 数据容器未确认，仅排除本体")];
+            [appRows addObject:@{@"icon":@"app",@"color":UIColor.systemIndigoColor,
+                @"title":e[@"name"],@"detail":detail,
+                @"checkOn":@([excluded containsObject:bid]),
+                @"action":^{
+                    NSMutableArray *cur=[LCUCExcludedBundleIds() mutableCopy];
+                    if([cur containsObject:bid])[cur removeObject:bid];
+                    else [cur addObject:bid];
+                    [UD() setObject:cur forKey:@"LCUC.backupExcludeApps"];
+                    [UD() synchronize];
+                }}];
+        }
+        return @[
+          @{@"title":LCUC_L(@"排除项"),
+            @"desc":LCUC_L(@"默认全量备份。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。"),
+            @"rows":rows},
+          @{@"title":LCUC_L(@"按 App 排除（本体+数据）"),@"desc":@"",@"rows":appRows}];
+    };
+    vc.sections=vc.rebuild();
+    [self.navigationController pushViewController:vc animated:YES];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSArray *found=LCUCBackupAppEntries();
+        dispatch_async(dispatch_get_main_queue(),^{ entries=found; [vc refresh]; });
+        for(NSDictionary *e in found){
+            unsigned long long f=0,b=0;
+            for(NSString *path in e[@"paths"])
+                LCUCBackupCountTreeP(path,nil,&f,&b,nil,nil);
+            dispatch_async(dispatch_get_main_queue(),^{
+                sizes[e[@"bundleId"]]=@(b); [vc refresh]; });
+        }
+    });
+}
+// WebDAV 页：配置 + 测试/备份/恢复/校验
+- (void)showWebDAVOptions{
+    __weak typeof(self) ws=self;
+    LCUCListVC *vc=[LCUCListVC new]; vc.title=@"WebDAV";
+    vc.rebuild=^NSArray*{
+        NSDictionary *cfg=LCUCWebDAVConfig();
+        return @[
+          @{@"title":LCUC_L(@"WebDAV 服务器"),
+            @"desc":LCUC_L(@"密码存钥匙串，不落明文。支持 Basic/Digest 认证。"),@"rows":@[
+            @{@"icon":@"link",@"color":UIColor.systemBlueColor,@"title":LCUC_L(@"服务器地址"),
+              @"field":@{@"placeholder":@"https://dav.example.com",@"value":cfg[@"url"],
+                @"keyboard":@(UIKeyboardTypeURL),
+                @"onChange":^(NSString *v){ [UD() setObject:v forKey:@"LCUC.webdavURL"]; [UD() synchronize]; }}},
+            @{@"icon":@"person",@"color":UIColor.systemTealColor,@"title":LCUC_L(@"用户名"),
+              @"field":@{@"placeholder":LCUC_L(@"用户名"),@"value":cfg[@"username"],
+                @"onChange":^(NSString *v){ [UD() setObject:v forKey:@"LCUC.webdavUser"]; [UD() synchronize]; }}},
+            @{@"icon":@"key",@"color":UIColor.systemOrangeColor,@"title":LCUC_L(@"密码"),
+              @"field":@{@"placeholder":LCUC_L(@"密码"),@"value":cfg[@"password"],@"secure":@YES,
+                @"onChange":^(NSString *v){ LCUCWebDAVPassword(YES,v); }}},
+            @{@"icon":@"folder",@"color":UIColor.systemGrayColor,@"title":LCUC_L(@"远程文件夹"),
+              @"field":@{@"placeholder":@"LCUpdateChecker",@"value":cfg[@"folder"],
+                @"onChange":^(NSString *v){ [UD() setObject:v forKey:@"LCUC.webdavFolder"]; [UD() synchronize]; }}},
+            @{@"icon":@"checkmark.circle",@"color":UIColor.systemGreenColor,
+              @"title":LCUC_L(@"测试连接"),@"chevron":@YES,
+              @"action":^{ [ws webdavTest]; }}]},
+          @{@"title":LCUC_L(@"WebDAV 备份"),@"desc":@"",@"rows":@[
+            @{@"icon":@"icloud.and.arrow.up",@"color":UIColor.systemGreenColor,
+              @"title":LCUC_L(@"备份到 WebDAV"),@"chevron":@YES,
+              @"action":^{ [ws webdavBackup]; }},
+            @{@"icon":@"icloud.and.arrow.down",@"color":UIColor.systemRedColor,
+              @"title":LCUC_L(@"从 WebDAV 恢复"),@"chevron":@YES,
+              @"action":^{ [ws webdavRestoreList]; }},
+            @{@"icon":@"checkmark.shield",@"color":UIColor.systemPurpleColor,
+              @"title":LCUC_L(@"校验 WebDAV 最新包"),@"detail":LCUC_L(@"只校验，不恢复"),
+              @"chevron":@YES,@"action":^{ [ws webdavValidateLatest]; }}]}];
+    };
+    vc.sections=vc.rebuild();
+    [self.navigationController pushViewController:vc animated:YES];
+}
+- (LCUCWebDAVClient*)webdavClientOrAlert{
+    if(!LCUCWebDAVConfigured()){
+        UIAlertController *ac=[UIAlertController alertControllerWithTitle:@"WebDAV"
+            message:LCUC_L(@"请先填写服务器地址。") preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+        [(self.navigationController.topViewController?:self) presentViewController:ac animated:YES completion:nil];
+        return nil;
+    }
+    LCUCWebDAVClient *client=[[LCUCWebDAVClient alloc] initWithConfig:LCUCWebDAVConfig()];
+    self.webdavClient=client;
+    return client;
+}
+- (void)webdavAlert:(NSString*)title message:(NSString*)msg{
+    UIAlertController *ac=[UIAlertController alertControllerWithTitle:title
         message:msg preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:armed?LCUC_L(@"取消武装"):LCUC_L(@"武装：下次刷新后强制后台检测")
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
-            LCUCTestForceBGSetArmed(!armed);
-            LCUC_LOG(@"test force bg check armed=%d (debug window)",!armed);
-            [self showTestDebugWindow]; // 重开刷新状态，免误判
-        }]];
-    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"关闭") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+    [(self.navigationController.topViewController?:self) presentViewController:ac animated:YES completion:nil];
+}
+- (void)webdavTest{
+    LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
+    LCUCProgressVC *prog=[self presentBackupProgress:@"WebDAV"];
+    [prog updateStage:LCUC_L(@"测试连接…") fraction:0 files:0 totalFiles:0
+        bytes:0 totalBytes:0 current:nil eta:NO];
+    __weak typeof(self) ws=self;
+    [client testConnection:^(BOOL ok,NSString *error){
+        [prog finish:^{
+            [ws webdavAlert:ok?LCUC_L(@"连接成功"):LCUC_L(@"连接失败")
+                message:ok?LCUC_L(@"WebDAV 服务器可达，远程文件夹可用。"):error];
+        }];
+    }];
+}
+- (void)webdavBackup{
+    LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
+    __weak typeof(self) ws=self;
+    [client listBackups:^(NSArray *entries,NSString *error){
+        if(error){ [ws webdavAlert:LCUC_L(@"备份未完成") message:error]; return; }
+        NSArray *backups=LCUCWebDAVBackupEntries(entries);
+        if(!backups.count){ [ws webdavGenerateAndUpload:client overwriteOld:@[]]; return; }
+        NSDictionary *latest=backups.firstObject;
+        UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"已有备份")
+            message:[NSString stringWithFormat:LCUC_L(@"WebDAV 上已有 %lu 份备份，最新一份：%@。覆盖将只保留新备份；保留两者则新建一份，旧备份不动。"),
+                (unsigned long)backups.count,latest[@"name"]]
+            preferredStyle:UIAlertControllerStyleAlert];
+        NSMutableArray *oldNames=[NSMutableArray array];
+        for(NSDictionary *b in backups)[oldNames addObject:b[@"name"]];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"覆盖") style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *a){ [ws webdavGenerateAndUpload:client overwriteOld:oldNames]; }]];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"保留两者") style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a){ [ws webdavGenerateAndUpload:client overwriteOld:@[]]; }]];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+        [(ws.navigationController.topViewController?:ws) presentViewController:ac animated:YES completion:nil];
+    }];
+}
+- (void)webdavGenerateAndUpload:(LCUCWebDAVClient*)client overwriteOld:(NSArray*)oldNames{
+    NSString *tmpDir=[NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"lcuc-webdav-%@",NSUUID.UUID.UUIDString]];
+    [NSFileManager.defaultManager createDirectoryAtPath:tmpDir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    __weak typeof(self) ws=self;
+    self.backupFinishHook=^(BOOL ok,NSString *dest,NSString *summary,id progObj){
+        LCUCProgressVC *prog=progObj;
+        if(!ok){
+            [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+            [prog finish:^{ [ws webdavAlert:LCUC_L(@"备份未完成") message:summary]; }];
+            return;
+        }
+        unsigned long long total=[[NSFileManager.defaultManager
+            attributesOfItemAtPath:dest error:nil][NSFileSize] unsignedLongLongValue];
+        [prog updateStage:LCUC_L(@"上传到 WebDAV…") fraction:0 files:0 totalFiles:1
+            bytes:0 totalBytes:total current:dest.lastPathComponent eta:YES];
+        [client uploadFile:dest filename:dest.lastPathComponent
+            progress:^(unsigned long long sent,unsigned long long tot){
+                [prog updateStage:nil fraction:LCUCProgressFraction(sent,tot?:total,NO)
+                    files:0 totalFiles:1 bytes:sent totalBytes:tot?:total
+                    current:dest.lastPathComponent eta:YES];
+            } done:^(BOOL upOk,NSString *error){
+                if(!upOk){
+                    [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+                    [prog finish:^{ [ws webdavAlert:LCUC_L(@"上传失败，旧备份未动")
+                        message:error]; }];
+                    return;
+                }
+                [client verifyRemoteSize:dest.lastPathComponent expected:total
+                    done:^(BOOL vOk,NSString *vErr){
+                    if(!vOk){
+                        [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+                        [prog finish:^{ [ws webdavAlert:LCUC_L(@"上传校验失败，旧备份未动")
+                            message:vErr]; }];
+                        return;
+                    }
+                    // 新包上传成功并校验大小后才删旧包（覆盖模式）
+                    __block NSUInteger left=oldNames.count;
+                    __block NSMutableArray *delFailed=[NSMutableArray array];
+                    void (^finishAll)(void)=^{
+                        [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+                        [prog finish:^{
+                            NSString *msg=[summary stringByAppendingFormat:@"\n%@",
+                                [NSString stringWithFormat:LCUC_L(@"已上传到 WebDAV：%@"),dest.lastPathComponent]];
+                            if(oldNames.count&&!delFailed.count)
+                                msg=[msg stringByAppendingFormat:LCUC_L(@"\n已覆盖旧备份 %lu 份。"),
+                                    (unsigned long)oldNames.count];
+                            else if(delFailed.count)
+                                msg=[msg stringByAppendingFormat:LCUC_L(@"\n新备份已上传，但 %lu 份旧备份没删掉：%@。"),
+                                    (unsigned long)delFailed.count,[delFailed componentsJoinedByString:@"、"]];
+                            [ws webdavAlert:LCUC_L(@"备份完成") message:msg];
+                        }];
+                    };
+                    if(!left){ finishAll(); return; }
+                    for(NSString *name in oldNames)
+                        [client deleteFile:name done:^(BOOL dOk,NSString *dErr){
+                            if(!dOk)[delFailed addObject:name];
+                            if(--left==0)finishAll();
+                        }];
+                }];
+            }];
+    };
+    [self runBackupTo:tmpDir scoped:nil scopedOn:NO overwriteOld:nil];
+}
+- (void)webdavDownload:(NSDictionary*)entry then:(void(^)(NSString *path))then{
+    LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
+    NSString *tmp=[NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"lcuc-webdav-%@-%@",NSUUID.UUID.UUIDString,entry[@"name"]]];
+    unsigned long long total=[entry[@"size"] unsignedLongLongValue];
+    LCUCProgressVC *prog=[self presentBackupProgress:@"WebDAV"];
+    [prog updateStage:LCUC_L(@"从 WebDAV 下载…") fraction:0 files:0 totalFiles:1
+        bytes:0 totalBytes:total current:entry[@"name"] eta:YES];
+    __weak typeof(self) ws=self;
+    [client downloadFile:entry[@"name"] toPath:tmp
+        progress:^(unsigned long long got,unsigned long long tot){
+            [prog updateStage:nil fraction:LCUCProgressFraction(got,tot?:total,NO)
+                files:0 totalFiles:1 bytes:got totalBytes:tot?:total
+                current:entry[@"name"] eta:YES];
+        } done:^(BOOL ok,NSString *error){
+            [prog finish:^{
+                if(!ok){
+                    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+                    [ws webdavAlert:LCUC_L(@"下载失败，现有数据未动") message:error];
+                    return;
+                }
+                unsigned long long got=[[NSFileManager.defaultManager
+                    attributesOfItemAtPath:tmp error:nil][NSFileSize] unsignedLongLongValue];
+                if(total&&got!=total){
+                    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+                    [ws webdavAlert:LCUC_L(@"下载不完整，现有数据未动")
+                        message:[NSString stringWithFormat:LCUC_L(@"大小对不上（远程 %@，下载 %@）。"),
+                            [[NSByteCountFormatter new] stringFromByteCount:(long long)total],
+                            [[NSByteCountFormatter new] stringFromByteCount:(long long)got]]];
+                    return;
+                }
+                ws.pendingTempCleanup=tmp;
+                if(then)then(tmp);
+            }];
+        }];
+}
+- (void)webdavRestoreList{
+    LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
+    __weak typeof(self) ws=self;
+    [client listBackups:^(NSArray *entries,NSString *error){
+        if(error){ [ws webdavAlert:LCUC_L(@"读取 WebDAV 失败") message:error]; return; }
+        NSArray *backups=LCUCWebDAVBackupEntries(entries);
+        if(!backups.count){ [ws webdavAlert:LCUC_L(@"没找到备份包")
+            message:LCUC_L(@"WebDAV 远程文件夹里没有备份包。")]; return; }
+        UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"从 WebDAV 恢复")
+            message:LCUC_L(@"选择要恢复的备份包") preferredStyle:UIAlertControllerStyleActionSheet];
+        NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"yyyy-MM-dd HH:mm";
+        for(NSDictionary *b in backups){
+            NSString *when=[b[@"modified"] longLongValue]
+                ?[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:[b[@"modified"] doubleValue]]]:@"";
+            NSString *title=[NSString stringWithFormat:@"%@\n%@ · %@",b[@"name"],when,
+                [[NSByteCountFormatter new] stringFromByteCount:(long long)[b[@"size"] unsignedLongLongValue]]];
+            [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a){
+                    [ws webdavDownload:b then:^(NSString *path){
+                        [ws confirmRestoreFrom:path scoped:nil scopedOn:NO];
+                    }];
+                }]];
+        }
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+        UIViewController *top=ws.navigationController.topViewController?:ws;
+        ac.popoverPresentationController.sourceView=top.view;
+        ac.popoverPresentationController.sourceRect=CGRectMake(CGRectGetMidX(top.view.bounds),CGRectGetMidY(top.view.bounds),1,1);
+        ac.popoverPresentationController.permittedArrowDirections=0;
+        [top presentViewController:ac animated:YES completion:nil];
+    }];
+}
+- (void)webdavValidateLatest{
+    LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
+    __weak typeof(self) ws=self;
+    [client listBackups:^(NSArray *entries,NSString *error){
+        if(error){ [ws webdavAlert:LCUC_L(@"读取 WebDAV 失败") message:error]; return; }
+        NSArray *backups=LCUCWebDAVBackupEntries(entries);
+        if(!backups.count){ [ws webdavAlert:LCUC_L(@"没找到备份包")
+            message:LCUC_L(@"WebDAV 远程文件夹里没有备份包。")]; return; }
+        [ws webdavDownload:backups.firstObject then:^(NSString *path){
+            [ws validateBackupFrom:path scoped:nil scopedOn:NO];
+        }];
+    }];
+}
+- (void)cleanupPendingTemp{
+    if(self.pendingTempCleanup.length)
+        [NSFileManager.defaultManager removeItemAtPath:self.pendingTempCleanup error:nil];
+    self.pendingTempCleanup=nil;
+}
+- (void)pickBackupFolder{
+    // 备份选目标文件夹；恢复/校验选 .zip 包（兼容旧文件夹备份）
+    NSArray *types=self.backupMode==1?@[UTTypeFolder]:@[UTTypeFolder,UTTypeZIP];
+    UIDocumentPickerViewController *pk=[[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:types asCopy:NO];
+    pk.delegate=self; pk.allowsMultipleSelection=NO;
+    [(self.navigationController.topViewController?:self) presentViewController:pk animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController*)c didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls{
+    NSURL *url=urls.firstObject; if(!url)return;
+    BOOL scoped=[url startAccessingSecurityScopedResource];
+    if(self.backupMode==1)[self confirmBackupTo:url.path scoped:url scopedOn:scoped];
+    else if(self.backupMode==3)[self validateBackupFrom:url.path scoped:url scopedOn:scoped];
+    else [self confirmRestoreFrom:url.path scoped:url scopedOn:scoped];
+}
+- (LCUCProgressVC*)presentBackupProgress:(NSString*)title{
+    LCUCProgressVC *vc=[[LCUCProgressVC alloc] initWithTitle:title];
+    UIViewController *top=self.navigationController.topViewController?:self;
+    [top presentViewController:vc animated:YES completion:nil];
+    return vc;
+}
+
+// ---- 后台备份：checkpoint 断点续备 + BGProcessingTask + 完成通知 ----
+static NSString *LCUCBackupCheckpointPath(void){
+    NSString *dir=[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/LCUpdateChecker"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:@"backup-checkpoint.json"];
+}
+static NSDictionary *LCUCBackupLoadCheckpoint(void){
+    NSData *d=[NSData dataWithContentsOfFile:LCUCBackupCheckpointPath()];
+    id o=d?[NSJSONSerialization JSONObjectWithData:d options:0 error:nil]:nil;
+    if(![o isKindOfClass:NSDictionary.class])return nil;
+    if(![NSFileManager.defaultManager fileExistsAtPath:o[@"part"]?:@""])return nil;
+    return o;
+}
+static void LCUCBackupSaveCheckpoint(NSDictionary *cp){
+    NSData *d=[NSJSONSerialization dataWithJSONObject:cp options:0 error:nil];
+    if(d)[d writeToFile:LCUCBackupCheckpointPath() atomically:YES];
+}
+static void LCUCBackupClearCheckpoint(void){
+    [NSFileManager.defaultManager removeItemAtPath:LCUCBackupCheckpointPath() error:nil];
+}
+static void LCUCBackupNotify(BOOL ok,NSString *body){
+    UNMutableNotificationContent *c=[UNMutableNotificationContent new];
+    c.title=ok?LCUC_L(@"备份完成"):LCUC_L(@"备份未完成");
+    c.body=body?:@""; c.sound=UNNotificationSound.defaultSound;
+    [UNUserNotificationCenter.currentNotificationCenter
+        addNotificationRequest:[UNNotificationRequest
+            requestWithIdentifier:@"LCUC.backup.done" content:c trigger:nil]
+        withCompletionHandler:nil];
+}
+static NSString *const kBGBackupTaskId=@"com.kdt.livecontainer.bgtask.lcupdatechecker.backup";
+static void LCUCBackupSubmitBGTask(void){
+    @try{
+        BGProcessingTaskRequest *req=[[BGProcessingTaskRequest alloc]
+            initWithIdentifier:kBGBackupTaskId];
+        req.requiresNetworkConnectivity=NO; req.requiresExternalPower=NO;
+        NSError *err=nil;
+        BOOL ok=[[BGTaskScheduler sharedScheduler] submitTaskRequest:req error:&err];
+        LCUC_LOG(@"backup bg processing submit ok=%d err=%@",ok,err.localizedDescription?:@"-");
+    }@catch(NSException *e){ LCUC_LOG(@"backup bg submit exception %@",e); }
+}
+// Files 式选择：目标位置已有有效备份才问覆盖/保留两者/取消，没有直接备份。
+// 覆盖也绝不先删旧——新备份完成并自校验通过后才删（见 runBackupTo 收尾）。
+- (void)confirmBackupTo:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSArray *existing=LCUCBackupExistingInFolder(folder);
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(!existing.count){
+                [self runBackupTo:folder scoped:url scopedOn:scoped overwriteOld:nil];
+                return;
+            }
+            NSDictionary *latest=existing.firstObject;
+            NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"yyyy-MM-dd HH:mm";
+            NSString *when=[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:[latest[@"created"] longLongValue]]];
+            NSMutableArray *oldPaths=[NSMutableArray array];
+            for(NSDictionary *b in existing)[oldPaths addObject:b[@"path"]];
+            UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"已有备份")
+                message:[NSString stringWithFormat:LCUC_L(@"该位置已有 %lu 份备份，最新一份：%@（%@）。覆盖将只保留新备份；保留两者则新建一份，旧备份不动。"),
+                    (unsigned long)existing.count,latest[@"name"],when]
+                preferredStyle:UIAlertControllerStyleAlert];
+            __weak typeof(self) ws=self;
+            [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"覆盖") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
+                [ws runBackupTo:folder scoped:url scopedOn:scoped overwriteOld:oldPaths]; }]];
+            [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"保留两者") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
+                [ws runBackupTo:folder scoped:url scopedOn:scoped overwriteOld:nil]; }]];
+            [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){
+                if(scoped)[url stopAccessingSecurityScopedResource]; }]];
+            [(self.navigationController.topViewController?:self) presentViewController:ac animated:YES completion:nil];
+        });
+    });
+}
+- (void)runBackupTo:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped overwriteOld:(NSArray*)oldPaths{
+    [self runBackupTo:folder scoped:url scopedOn:scoped overwriteOld:oldPaths resume:nil];
+}
+- (void)runBackupTo:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped
+       overwriteOld:(NSArray*)oldPaths resume:(NSDictionary*)resumeCp{
+    [UD() synchronize]; [NSUserDefaults.standardUserDefaults synchronize];
+    LCUCProgressVC *prog=[self presentBackupProgress:LCUC_L(@"正在备份")];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        __block NSArray *overwriteOld=oldPaths;
+        NSFileManager *fm=NSFileManager.defaultManager;
+        NSDateFormatter *df=[NSDateFormatter new]; df.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        df.dateFormat=@"yyyyMMdd-HHmmss";
+        // 同秒重复备份不能撞名合并：撞名会让旧 manifest 在拷贝中途冒充完整
+        NSString *base=[NSString stringWithFormat:@"SideStoreLiveContainerBackup-%@",[df stringFromDate:NSDate.date]];
+        __block NSString *dest=resumeCp[@"dest"]?:[folder stringByAppendingPathComponent:[base stringByAppendingString:@".zip"]];
+        if(!resumeCp)for(int n=2;[fm fileExistsAtPath:dest];n++)
+            dest=[folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%d.zip",base,n]];
+        // 临时包 + checkpoint：完成才改名正式包；被杀/挂起后可断点续备
+        NSString *part=resumeCp[@"part"]?:[dest stringByAppendingString:@".lcuc-part"];
+        if(resumeCp[@"overwriteOld"])overwriteOld=resumeCp[@"overwriteOld"];
+        __block UIBackgroundTaskIdentifier bgIdent=UIBackgroundTaskInvalid;
+        dispatch_async(dispatch_get_main_queue(),^{
+            bgIdent=[UIApplication.sharedApplication
+                beginBackgroundTaskWithName:@"LCUCBackup" expirationHandler:^{
+                    LCUCBackupSubmitBGTask(); // 系统要挂起：checkpoint 已周期落盘，BG 续跑
+                    if(bgIdent!=UIBackgroundTaskInvalid){
+                        [UIApplication.sharedApplication endBackgroundTask:bgIdent];
+                        bgIdent=UIBackgroundTaskInvalid;
+                    }
+                }];
+        });
+        NSArray *roots=LCUCBackupRoots();
+        // 先估总量查空间：空间不足拷一半的残缺备份最危险（恢复会镜像删数据）
+        [prog updateStage:LCUC_L(@"计算总量…") fraction:0 files:0 totalFiles:0
+            bytes:0 totalBytes:0 current:nil eta:NO];
+        NSDictionary *excl=resumeCp[@"excl"]?:LCUCBackupCurrentExclusions();
+        if(excl)LCUC_LOG(@"backup exclusions cache=%d tmp=%d apps=%lu prefixes=%lu",
+            [excl[@"cache"] boolValue],[excl[@"tmp"] boolValue],
+            (unsigned long)[excl[@"apps"] count],(unsigned long)[excl[@"prefixes"] count]);
+        unsigned long long needFiles=0,needBytes=0;
+        NSMutableDictionary *cats=[NSMutableDictionary dictionary];
+        NSMutableSet *seenInodes=[NSMutableSet set];
+        for(NSArray *root in roots)
+            LCUCBackupCountRoot(root[0],root[1],part,&needFiles,&needBytes,
+                ^(unsigned long long f,unsigned long long b,NSString *cur){
+                [prog updateStage:nil fraction:0 files:f totalFiles:0
+                    bytes:b totalBytes:0 current:cur eta:NO]; },cats,seenInodes,excl);
+        NSMutableArray *rootNameList=[NSMutableArray array];
+        for(NSArray *root in roots)[rootNameList addObject:root[0]];
+        LCUC_LOG(@"backup composition files=%llu logical=%llu disk=%llu hardlinkDup=%llu apps=%llu appData=%llu tweaks=%llu cacheTmp=%llu settings=%llu appGroup=%llu other=%llu roots=%@",
+            needFiles,needBytes,[cats[@"diskBytes"] unsignedLongLongValue],
+            [cats[@"hardlinkDupBytes"] unsignedLongLongValue],
+            [cats[@"apps"] unsignedLongLongValue],[cats[@"appData"] unsignedLongLongValue],
+            [cats[@"tweaks"] unsignedLongLongValue],[cats[@"cacheTmp"] unsignedLongLongValue],
+            [cats[@"settings"] unsignedLongLongValue],[cats[@"appGroup"] unsignedLongLongValue],
+            [cats[@"other"] unsignedLongLongValue],
+            [rootNameList componentsJoinedByString:@","]);
+        NSNumber *avail=nil;
+        [[NSURL fileURLWithPath:folder] getResourceValue:&avail
+            forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+        NSString *failReason=nil;
+        // 压缩后体积未知：按原始 70% 粗估预检，写包失败会作废新包、旧备份不动
+        if(avail&&needBytes*0.7>[avail unsignedLongLongValue]&&needBytes>64*1024*1024)
+            failReason=[NSString stringWithFormat:LCUC_L(@"目标位置空间不足：需要约 %.1f MB，可用约 %.1f MB。"),
+                needBytes*0.7/1048576.0,[avail unsignedLongLongValue]/1048576.0];
+        LCUCZipWriter *zw=nil;
+        unsigned long long files=0,bytes=0;
+        NSMutableArray *errors=[NSMutableArray array];
+        NSMutableArray *skipped=[NSMutableArray array];
+        if(!failReason&&resumeCp){
+            // 续备对账：已完成条目源文件变了（size/mtime）就从该条截断重拷
+            NSArray *cpEntries=resumeCp[@"entries"]?:@[];
+            NSMutableDictionary *rootByName=[NSMutableDictionary dictionary];
+            for(NSArray *r in roots)rootByName[r[0]]=r[1];
+            NSUInteger keep=cpEntries.count;
+            for(NSUInteger i=0;i<cpEntries.count;i++){
+                NSDictionary *e=cpEntries[i]; NSString *name=e[@"name"];
+                if([name hasSuffix:@"/"]||[name isEqual:@"keychain.json"]||
+                   [name isEqual:@"manifest.json"])continue;
+                NSArray *parts=[name componentsSeparatedByString:@"/"];
+                NSString *rootPath=rootByName[parts.firstObject];
+                if(!rootPath){keep=i;break;}
+                NSString *src=[rootPath stringByAppendingPathComponent:
+                    [[parts subarrayWithRange:NSMakeRange(1,parts.count-1)]
+                        componentsJoinedByString:@"/"]];
+                struct stat st;
+                if(lstat(src.fileSystemRepresentation,&st)!=0||
+                   (S_ISREG(st.st_mode)&&((unsigned long long)st.st_size!=
+                        [e[@"size"] unsignedLongLongValue]||
+                        st.st_mtime!=[e[@"mtime"] longLongValue]))){keep=i;break;}
+            }
+            NSArray *keepEntries=[cpEntries subarrayWithRange:NSMakeRange(0,keep)];
+            unsigned long long keepOffset=keep<cpEntries.count
+                ?[cpEntries[keep][@"offset"] unsignedLongLongValue]
+                :[resumeCp[@"offset"] unsignedLongLongValue];
+            zw=[[LCUCZipWriter alloc] initResumeWithPath:part entries:keepEntries
+                                                  offset:keepOffset];
+            if(zw){
+                NSMutableSet *skipNames=[NSMutableSet set];
+                for(NSDictionary *e in keepEntries){
+                    [skipNames addObject:e[@"name"]];
+                    BOOL isDir=[e[@"name"] hasSuffix:@"/"];
+                    BOOL isLink=([e[@"mode"] unsignedIntValue]&0170000)==0120000;
+                    if(!isDir&&!isLink){files++;bytes+=[e[@"size"] unsignedLongLongValue];}
+                }
+                gLCUCBackupSkipNames=skipNames;
+                skipped=[(resumeCp[@"skipped"]?:@[]) mutableCopy];
+                LCUC_LOG(@"backup resume keep=%lu/%lu files=%llu bytes=%llu",
+                    (unsigned long)keep,(unsigned long)cpEntries.count,files,bytes);
+            }else failReason=LCUC_L(@"无法在所选位置创建备份包。");
+        }else if(!failReason){
+            zw=[[LCUCZipWriter alloc] initWithPath:part];
+            if(!zw)failReason=LCUC_L(@"无法在所选位置创建备份包。");
+        }
+        // checkpoint 节流落盘：每 200 文件或 5 秒
+        __block NSTimeInterval lastCpAt=0; __block unsigned long long lastCpFiles=0;
+        gLCUCBackupCheckpointBlock=^(LCUCZipWriter *w,unsigned long long f,
+                                     unsigned long long b,NSMutableArray *sk){
+            NSTimeInterval now=NSDate.date.timeIntervalSince1970;
+            if(f-lastCpFiles<200&&now-lastCpAt<5)return;
+            lastCpAt=now; lastCpFiles=f;
+            LCUCBackupSaveCheckpoint(@{@"dest":dest,@"part":part,@"folder":folder,
+                @"overwriteOld":overwriteOld?:@[],@"excl":excl?:@{},
+                @"entries":[w checkpointEntries],@"offset":@(w.offset),
+                @"skipped":sk?:@[],@"created":@(now)});
+        };
+        NSMutableArray *rootNames=[NSMutableArray array];
+        NSDictionary *kc=nil;
+        if(!failReason){
+            for(NSArray *root in roots){
+                [rootNames addObject:root[0]];
+                LCUCZipBackupTree(zw,root[1],root[0],part,&files,&bytes,skipped,
+                    ^(unsigned long long f,unsigned long long b,NSString *cur){
+                    // 压缩占 0-92%，钥匙串/自校验/删旧备份留尾段，进度不假满
+                    [prog updateStage:LCUC_L(@"压缩备份中")
+                        fraction:LCUCProgressFraction(b,needBytes,NO)*0.92
+                        files:f totalFiles:needFiles bytes:b totalBytes:needBytes
+                        current:cur eta:YES]; },excl);
+            }
+            [prog updateStage:LCUC_L(@"导出钥匙串…") fraction:0.93
+                files:files totalFiles:needFiles bytes:bytes totalBytes:needBytes
+                current:nil eta:NO];
+            kc=LCUCKeychainExport();
+            NSData *kcd=[NSJSONSerialization dataWithJSONObject:kc options:0 error:nil];
+            // 包文件本身 0600（writer 创建时），keychain 条目权限 0600
+            if(!kcd||![zw addData:kcd name:@"keychain.json" mode:0100600])
+                failReason=LCUC_L(@"钥匙串导出写入失败，备份作废。");
+        }
+        for(NSDictionary *e in skipped)LCUC_LOG(@"backup skipped %@",LCUCBackupErrText(e));
+        if(!failReason){
+            NSDictionary *manifest=@{@"format":@"lcuc-lc-backup-1",@"created":@((long long)NSDate.date.timeIntervalSince1970),
+                @"plugin":LCUC_VERSION,@"roots":rootNames,@"files":@(files),@"bytes":@(bytes),
+                @"errors":@0,@"tmpErrors":@(skipped.count),
+                @"skipped":@(skipped.count),
+                @"skippedFiles":[[skipped subarrayWithRange:NSMakeRange(0,MIN(skipped.count,(NSUInteger)50))]
+                    valueForKey:@"path"],
+                @"skippedCritical":@([[skipped valueForKey:@"path"] indexesOfObjectsPassingTest:
+                    ^BOOL(NSString *rp,NSUInteger i,BOOL *stop){ return LCUCBackupIsCritical(rp); }].count),
+                @"keychainItems":@([kc[@"items"] count]),@"keychainFailed":kc[@"failed"]?:@0,
+                @"composition":cats,@"exclusions":excl?:@{}};
+            NSData *md=[NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil];
+            // manifest 最后入包：它在包里才代表备份完整，恢复端靠它对账
+            if(!md||![zw addData:md name:@"manifest.json" mode:0100600]||![zw finish])
+                failReason=LCUC_L(@"manifest 写入失败，备份作废。");
+            // 自校验通过才算成功：覆盖模式下这是删旧备份的前提，校验不过
+            // 整份作废、旧备份原样保留，绝不两头空。
+            if(!failReason){
+                [prog updateStage:LCUC_L(@"自校验中…") fraction:0.95
+                    files:files totalFiles:needFiles bytes:bytes totalBytes:needBytes
+                    current:nil eta:NO];
+                LCUCZipReader *zr=[LCUCZipReader readerWithPath:part];
+                NSString *invalid=LCUCZipValidateDirectory(zr,manifest);
+                if(invalid)failReason=[NSString stringWithFormat:LCUC_L(@"新备份自校验未通过（%@），已作废。"),invalid];
+            }
+        }
+        gLCUCBackupSkipNames=nil; gLCUCBackupCheckpointBlock=nil;
+        if(failReason){
+            [zw abort];
+            if([fm fileExistsAtPath:part]){
+                NSString *bad=[[dest stringByDeletingPathExtension] stringByAppendingString:@"-incomplete.zip"];
+                if([fm fileExistsAtPath:bad])bad=[bad stringByAppendingFormat:@"-%d",(int)getpid()];
+                [fm moveItemAtPath:part toPath:bad error:nil];
+            }
+            LCUCBackupClearCheckpoint();
+        }else{
+            if([fm fileExistsAtPath:dest])[fm removeItemAtPath:dest error:nil];
+            if(![fm moveItemAtPath:part toPath:dest error:nil])
+                failReason=LCUC_L(@"无法在所选位置创建备份包。");
+            else LCUCBackupClearCheckpoint();
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(bgIdent!=UIBackgroundTaskInvalid){
+                [UIApplication.sharedApplication endBackgroundTask:bgIdent];
+                bgIdent=UIBackgroundTaskInvalid;
+            }
+        });
+        LCUCBackupNotify(!failReason,failReason?:
+            [NSString stringWithFormat:LCUC_L(@"%llu 个文件 · %@"),files,dest.lastPathComponent]);
+        // 覆盖收尾：只有走到这里且无 failReason（已自校验）才删旧备份；
+        // 空间估算按新旧共存算（avail 未扣旧备份），不够就上面直接失败不删旧。
+        if(!failReason&&overwriteOld.count)
+            [prog updateStage:LCUC_L(@"删除旧备份…") fraction:0.99
+                files:files totalFiles:needFiles bytes:bytes totalBytes:needBytes
+                current:nil eta:NO];
+        NSArray *overwriteFailed=LCUCBackupFinishOverwrite(folder,overwriteOld,dest,!failReason);
+        LCUC_LOG(@"backup %@ files=%llu bytes=%llu errors=%lu skipped=%lu keychain=%lu/%@ dest=%@ overwriteOld=%lu overwriteFailed=%lu",
+            failReason?@"FAILED":@"done",files,bytes,(unsigned long)errors.count,
+            (unsigned long)skipped.count,(unsigned long)[kc[@"items"] count],kc[@"failed"]?:@0,
+            dest.lastPathComponent,(unsigned long)overwriteOld.count,(unsigned long)overwriteFailed.count);
+        if(self.backupFinishHook){ // WebDAV：同一进度卡继续上传阶段，不弹本地完成窗
+            void (^hook)(BOOL,NSString*,NSString*,id)=self.backupFinishHook;
+            self.backupFinishHook=nil;
+            NSString *summary=failReason?:[NSString stringWithFormat:
+                LCUC_L(@"%llu 个文件 · 原始 %@ → 压缩包 %@"),files,
+                [[NSByteCountFormatter new] stringFromByteCount:(long long)bytes],
+                [[NSByteCountFormatter new] stringFromByteCount:(long long)
+                    [[fm attributesOfItemAtPath:dest error:nil][NSFileSize] unsignedLongLongValue]]];
+            if(!failReason&&skipped.count)
+                summary=[summary stringByAppendingFormat:LCUC_L(@"\n跳过 %lu 个文件（详见全量日志）。"),
+                    (unsigned long)skipped.count];
+            dispatch_async(dispatch_get_main_queue(),^{ hook(!failReason,dest,summary,prog); });
+            return;
+        }
+        [prog finish:^{
+                if(scoped)[url stopAccessingSecurityScopedResource];
+                UIAlertController *done;
+                if(failReason){
+                    NSString *msg=overwriteOld.count?[failReason stringByAppendingString:LCUC_L(@"\n旧备份未动。")]:failReason;
+                    done=[UIAlertController alertControllerWithTitle:LCUC_L(@"备份未完成")
+                        message:msg preferredStyle:UIAlertControllerStyleAlert];
+                }else{
+                    NSString *msg=[NSString stringWithFormat:LCUC_L(@"%llu 个文件 · %.1f MB\n钥匙串 %lu 项%@\n%@\n含账户密码与证书私钥，务必保管好，不要外传。"),
+                            files,bytes/1048576.0,(unsigned long)[kc[@"items"] count],
+                            [kc[@"failed"] unsignedIntegerValue]
+                                ?[NSString stringWithFormat:LCUC_L(@"（%lu 项不可导出，如 SEP 密钥）"),
+                                    (unsigned long)[kc[@"failed"] unsignedIntegerValue]]:@"",
+                            dest.lastPathComponent];
+                    unsigned long long zipSize=[[fm attributesOfItemAtPath:dest error:nil][NSFileSize] unsignedLongLongValue];
+                    NSByteCountFormatter *bfmt=[NSByteCountFormatter new];
+                    bfmt.countStyle=NSByteCountFormatterCountStyleFile;
+                    msg=[msg stringByAppendingFormat:@"\n%@",
+                        [NSString stringWithFormat:LCUC_L(@"原始 %@ → 压缩包 %@（节省 %d%%）"),
+                            [bfmt stringFromByteCount:(long long)bytes],
+                            [bfmt stringFromByteCount:(long long)zipSize],
+                            bytes?(int)lround(100.0*(1.0-(double)zipSize/(double)bytes)):0]];
+                    unsigned long long otherBytes=[cats[@"tweaks"] unsignedLongLongValue]
+                        +[cats[@"settings"] unsignedLongLongValue]
+                        +[cats[@"appGroup"] unsignedLongLongValue]
+                        +[cats[@"other"] unsignedLongLongValue];
+                    msg=[msg stringByAppendingFormat:@"\n%@",
+                        [NSString stringWithFormat:LCUC_L(@"构成：App 本体 %@ · App 数据 %@ · 缓存/tmp %@ · 其他 %@"),
+                            [bfmt stringFromByteCount:(long long)[cats[@"apps"] unsignedLongLongValue]],
+                            [bfmt stringFromByteCount:(long long)[cats[@"appData"] unsignedLongLongValue]],
+                            [bfmt stringFromByteCount:(long long)[cats[@"cacheTmp"] unsignedLongLongValue]],
+                            [bfmt stringFromByteCount:(long long)otherBytes]]];
+                    NSUInteger critSkipped=0;
+                    if(skipped.count){
+                        NSMutableArray *sl=[NSMutableArray array];
+                        for(NSDictionary *e in skipped){
+                            if(LCUCBackupIsCritical(e[@"path"]))critSkipped++;
+                            if(sl.count<5)[sl addObject:LCUCBackupErrText(e)]; }
+                        msg=[msg stringByAppendingFormat:critSkipped
+                            ?LCUC_L(@"\n⚠️ 跳过 %lu 个文件（其中 %lu 个关键文件，多次重试仍失败）：\n%@%@")
+                            :LCUC_L(@"\n跳过 %lu 个文件（多次重试仍失败）：\n%@%@"),
+                            (unsigned long)skipped.count,(unsigned long)critSkipped,
+                            [sl componentsJoinedByString:@"\n"],
+                            skipped.count>5?LCUC_L(@"\n等，详见全量日志。"):@""];
+                    }
+                    if(overwriteOld.count&&!overwriteFailed.count)
+                        msg=[msg stringByAppendingFormat:LCUC_L(@"\n已覆盖旧备份 %lu 份。"),(unsigned long)overwriteOld.count];
+                    else if(overwriteFailed.count)
+                        msg=[msg stringByAppendingFormat:LCUC_L(@"\n新备份已完成，但 %lu 份旧备份没删掉：%@。"),
+                            (unsigned long)overwriteFailed.count,[overwriteFailed componentsJoinedByString:@"、"]];
+                    done=[UIAlertController alertControllerWithTitle:critSkipped?LCUC_L(@"备份完成（有关键文件跳过）")
+                        :(overwriteFailed.count?LCUC_L(@"备份完成（旧备份未删净）"):LCUC_L(@"备份完成"))
+                        message:msg preferredStyle:UIAlertControllerStyleAlert];
+                }
+                [done addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+                [self presentViewController:done animated:YES completion:nil];
+        }];
+    });
+}
+static BOOL LCUCIsZipBackup(NSString *path){
+    struct stat st;
+    return [path.lowercaseString hasSuffix:@".zip"] &&
+        lstat(path.fileSystemRepresentation,&st)==0 && S_ISREG(st.st_mode);
+}
+- (void)validateBackupFrom:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    // 校验永远只针对最新那个包：选位置则扫最新一份，旧包不验不报；
+    // 直接选单个 .zip 就验该包。恢复不受此影响（用户选具体包）。
+    struct stat vst;
+    BOOL pickedDir=lstat(folder.fileSystemRepresentation,&vst)==0&&S_ISDIR(vst.st_mode);
+    if(pickedDir){
+        NSString *latest=LCUCBackupLatestInFolder(folder);
+        if(!latest){
+            if(scoped)[url stopAccessingSecurityScopedResource];
+            UIAlertController *bad=[UIAlertController alertControllerWithTitle:LCUC_L(@"没找到备份包")
+                message:LCUC_L(@"该位置没有 SideStoreLiveContainerBackup- 开头的备份包。")
+                preferredStyle:UIAlertControllerStyleAlert];
+            [bad addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+            [(self.navigationController.topViewController?:self) presentViewController:bad animated:YES completion:nil];
+            return;
+        }
+        folder=latest;
+    }
+    BOOL isZip=LCUCIsZipBackup(folder);
+    LCUCZipReader *zr=isZip?[LCUCZipReader readerWithPath:folder]:nil;
+    NSDictionary *manifest=isZip?LCUCZipManifest(zr):LCUCBackupManifest(folder);
+    LCUCProgressVC *prog=[self presentBackupProgress:LCUC_L(@"正在校验备份")];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        unsigned long long mf=[manifest[@"files"] unsignedLongLongValue];
+        unsigned long long mb=[manifest[@"bytes"] unsignedLongLongValue];
+        [prog updateStage:LCUC_L(@"校验中…") fraction:0 files:0 totalFiles:mf
+            bytes:0 totalBytes:mb current:nil eta:NO];
+        LCUCBackupProgress vprog=^(unsigned long long f,unsigned long long b,NSString *cur){
+            [prog updateStage:nil fraction:LCUCProgressFraction(b,mb,NO)*0.98
+                files:f totalFiles:mf bytes:b totalBytes:mb current:cur eta:YES]; };
+        NSString *invalid=!manifest?LCUC_L(@"不是有效的备份")
+            :(isZip?LCUCZipValidate(zr,manifest,vprog)
+                   :LCUCBackupValidateP(folder,manifest,vprog));
+        [prog finish:^{
+            if(scoped)[url stopAccessingSecurityScopedResource];
+                NSDateFormatter *vdf=[NSDateFormatter new]; vdf.dateFormat=@"yyyy-MM-dd HH:mm";
+                NSString *vwhen=manifest?[vdf stringFromDate:[NSDate dateWithTimeIntervalSince1970:
+                    [manifest[@"created"] doubleValue]]]:@"";
+                NSString *vhead=[NSString stringWithFormat:LCUC_L(@"校验的是最新包：%@（%@）\n"),
+                    folder.lastPathComponent,vwhen];
+                NSString *vmsg=invalid;
+                if(!vmsg){
+                    vmsg=[NSString stringWithFormat:LCUC_L(@"%llu 个文件 · %.1f MB，钥匙串 %llu 项，可放心恢复。"),
+                        [manifest[@"files"] unsignedLongLongValue],
+                        [manifest[@"bytes"] unsignedLongLongValue]/1048576.0,
+                        [manifest[@"keychainItems"] unsignedLongLongValue]];
+                    if(isZip)vmsg=[vmsg stringByAppendingFormat:LCUC_L(@"\n原始 %@ → 压缩包 %@"),
+                        [[NSByteCountFormatter new] stringFromByteCount:(long long)[manifest[@"bytes"] unsignedLongLongValue]],
+                        [[NSByteCountFormatter new] stringFromByteCount:(long long)[[NSFileManager.defaultManager attributesOfItemAtPath:folder error:nil][NSFileSize] unsignedLongLongValue]]];
+                    if([manifest[@"skipped"] unsignedLongLongValue])
+                        vmsg=[vmsg stringByAppendingFormat:LCUC_L(@"\n这份备份跳过了 %llu 个文件（恢复后缺这几个）。"),
+                            [manifest[@"skipped"] unsignedLongLongValue]];
+                    vmsg=[vmsg stringByAppendingString:LCUCExclusionSummary(manifest)?:@""];
+                }
+                UIAlertController *ac=[UIAlertController
+                    alertControllerWithTitle:invalid?LCUC_L(@"备份不完整"):LCUC_L(@"备份完整 ✓")
+                    message:[vhead stringByAppendingString:vmsg]
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+                [self cleanupPendingTemp];
+                [self presentViewController:ac animated:YES completion:nil];
+        }];
+    });
+}
+- (void)confirmRestoreFrom:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    BOOL isZip=LCUCIsZipBackup(folder);
+    LCUCZipReader *zr=isZip?[LCUCZipReader readerWithPath:folder]:nil;
+    NSDictionary *manifest=isZip?LCUCZipManifest(zr):LCUCBackupManifest(folder);
+    if(!manifest){
+        [self cleanupPendingTemp];
+        if(scoped)[url stopAccessingSecurityScopedResource];
+        UIAlertController *bad=[UIAlertController alertControllerWithTitle:LCUC_L(@"不是有效的备份")
+            message:LCUC_L(@"请选择备份包 .zip（旧版备份文件夹亦可）。")
+            preferredStyle:UIAlertControllerStyleAlert];
+        [bad addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:bad animated:YES completion:nil];
+        return;
+    }
+    // 恢复前先全量对账（文件数/字节/根目录/钥匙串条数），残缺备份直接拒绝：
+    // 镜像恢复会把当前数据删成残缺备份的样子，校验必须在动任何文件之前。
+    LCUCProgressVC *prog=[self presentBackupProgress:LCUC_L(@"正在校验备份")];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        unsigned long long mf=[manifest[@"files"] unsignedLongLongValue];
+        unsigned long long mb=[manifest[@"bytes"] unsignedLongLongValue];
+        [prog updateStage:LCUC_L(@"校验中…") fraction:0 files:0 totalFiles:mf
+            bytes:0 totalBytes:mb current:nil eta:NO];
+        LCUCBackupProgress vprog=^(unsigned long long f,unsigned long long b,NSString *cur){
+            [prog updateStage:nil fraction:LCUCProgressFraction(b,mb,NO)*0.98
+                files:f totalFiles:mf bytes:b totalBytes:mb current:cur eta:YES]; };
+        NSString *invalid=isZip?LCUCZipValidate(zr,manifest,vprog)
+                               :LCUCBackupValidateP(folder,manifest,vprog);
+        [prog finish:^{
+                if(invalid){
+                    [self cleanupPendingTemp];
+                    if(scoped)[url stopAccessingSecurityScopedResource];
+                    UIAlertController *bad=[UIAlertController alertControllerWithTitle:LCUC_L(@"备份不完整，已拒绝恢复")
+                        message:invalid preferredStyle:UIAlertControllerStyleAlert];
+                    [bad addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+                    [self presentViewController:bad animated:YES completion:nil];
+                    return;
+                }
+                NSDateFormatter *df=[NSDateFormatter new];
+                df.dateFormat=@"yyyy-MM-dd HH:mm";
+                NSString *when=[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:
+                    [manifest[@"created"] doubleValue]]];
+                NSString *rmsg=[NSString stringWithFormat:LCUC_L(@"备份于 %@（插件 %@）：%llu 个文件 · %.1f MB，钥匙串 %llu 项%@。\n将覆盖当前全部设置、App、插件与缓存，当前数据会被替换。恢复后 LiveContainer 会自动退出，重新打开即生效。"),
+                        when,manifest[@"plugin"]?:@"?",
+                        [manifest[@"files"] unsignedLongLongValue],
+                        [manifest[@"bytes"] unsignedLongLongValue]/1048576.0,
+                        [manifest[@"keychainItems"] unsignedLongLongValue],
+                        [manifest[@"keychainFailed"] unsignedLongLongValue]
+                            ?[NSString stringWithFormat:LCUC_L(@"（备份时 %llu 项不可导出）"),
+                                [manifest[@"keychainFailed"] unsignedLongLongValue]]:@""];
+                if([manifest[@"skipped"] unsignedLongLongValue])
+                    rmsg=[rmsg stringByAppendingFormat:LCUC_L(@"\n⚠️ 这份备份跳过了 %llu 个文件，恢复后缺这几个。"),
+                        [manifest[@"skipped"] unsignedLongLongValue]];
+                rmsg=[rmsg stringByAppendingString:LCUCExclusionSummary(manifest)?:@""];
+                UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"恢复备份？")
+                    message:rmsg preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"恢复并退出") style:UIAlertActionStyleDestructive
+                    handler:^(UIAlertAction *a){ [self runRestoreFrom:folder scoped:url scopedOn:scoped]; }]];
+                [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel
+                    handler:^(UIAlertAction *a){ [self cleanupPendingTemp];
+                        if(scoped)[url stopAccessingSecurityScopedResource]; }]];
+                [self presentViewController:ac animated:YES completion:nil];
+        }];
+    });
+}
+- (void)runRestoreFrom:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    LCUCProgressVC *prog=[self presentBackupProgress:LCUC_L(@"正在恢复")];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        unsigned long long files=0,bytes=0; NSMutableArray *errors=[NSMutableArray array];
+        NSArray *curRoots=LCUCBackupRoots();
+        NSMutableArray *curNames=[NSMutableArray array];
+        NSMutableDictionary *curByName=[NSMutableDictionary dictionary];
+        for(NSArray *r in curRoots){[curNames addObject:r[0]];curByName[r[0]]=r[1];}
+        BOOL isZip=LCUCIsZipBackup(folder);
+        LCUCZipReader *zr=isZip?[LCUCZipReader readerWithPath:folder]:nil;
+        NSDictionary *manifest=isZip?LCUCZipManifest(zr):LCUCBackupManifest(folder);
+        NSArray *backupNames=[manifest[@"roots"] isKindOfClass:NSArray.class]
+            ? manifest[@"roots"] : @[];
+        // 两个备份根映射到同一当前根时（如新装只剩一个 AppGroup）不做镜像
+        // 删除：后恢复的根会把先恢复的当垃圾删掉。合并恢复、宁可留垃圾。
+        NSMutableDictionary *mapCount=[NSMutableDictionary dictionary];
+        NSMutableDictionary *mapping=[NSMutableDictionary dictionary];
+        for(NSString *bName in backupNames){
+            NSString *mapped=LCUCBackupMapRoot(bName,curNames);
+            if(!mapped||!curByName[mapped]){
+                [errors addObject:@{@"path":bName,@"stage":@"map-root",@"errno":@0,
+                    @"reason":LCUC_L(@"当前容器没有对应的恢复位置")}];
+                continue;
+            }
+            mapping[bName]=mapped;
+            mapCount[mapped]=@([mapCount[mapped] unsignedIntegerValue]+1);
+        }
+        unsigned long long mf=[manifest[@"files"] unsignedLongLongValue];
+        unsigned long long mb=[manifest[@"bytes"] unsignedLongLongValue];
+        // 恢复空间预检：备份比当前数据大多少就至少要多少空闲，不够拒绝、
+        // 不动现有数据（中途失败+镜像删除会把 LC 弄残缺）
+        unsigned long long curFiles=0,curBytes=0;
+        for(NSArray *r in curRoots)LCUCBackupCountTreeP(r[1],folder,&curFiles,&curBytes,nil,nil);
+        NSNumber *avail=[NSFileManager.defaultManager
+            attributesOfFileSystemForPath:NSHomeDirectory() error:nil][NSFileSystemFreeSize];
+        unsigned long long needMore=mb>curBytes?mb-curBytes:0;
+        if(avail&&needMore>[avail unsignedLongLongValue]){
+            [prog finish:^{
+                if(scoped)[url stopAccessingSecurityScopedResource];
+                UIAlertController *bad=[UIAlertController alertControllerWithTitle:LCUC_L(@"空间不足，未恢复")
+                    message:[NSString stringWithFormat:LCUC_L(@"恢复还差约 %.0f MB 空闲空间，当前数据未改动。清理空间后重试。"),
+                        (needMore-[avail unsignedLongLongValue])/1048576.0]
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [bad addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+                [self presentViewController:bad animated:YES completion:nil];
+            }];
+            return;
+        }
+        [prog updateStage:LCUC_L(@"恢复中") fraction:0 files:0 totalFiles:mf
+            bytes:0 totalBytes:mb current:nil eta:NO];
+        NSMutableArray *restoredRoots=[NSMutableArray array];
+        if(isZip){
+            LCUCZipRestore(zr,manifest,curByName,mapping,mapCount,folder,&files,&bytes,errors,restoredRoots,
+                ^(unsigned long long f,unsigned long long b,NSString *cur){
+                [prog updateStage:LCUC_L(@"恢复中")
+                    fraction:LCUCProgressFraction(b,mb,NO)*0.92
+                    files:f totalFiles:mf bytes:b totalBytes:mb current:cur eta:YES]; });
+        }
+        for(NSString *bName in isZip?@[]:backupNames){
+            NSString *mapped=mapping[bName]; if(!mapped)continue;
+            NSString *src=[folder stringByAppendingPathComponent:bName];
+            if(![NSFileManager.defaultManager fileExistsAtPath:src])continue;
+            NSUInteger errBefore=errors.count;
+            LCUCBackupCopyTreeR(src,curByName[mapped],folder,bName,&files,&bytes,errors,nil,
+                ^(unsigned long long f,unsigned long long b,NSString *cur){
+                [prog updateStage:LCUC_L(@"恢复中")
+                    fraction:LCUCProgressFraction(b,mb,NO)*0.92
+                    files:f totalFiles:mf bytes:b totalBytes:mb current:cur eta:YES]; });
+            // 该根有拷贝失败绝不镜像删除：删掉的可能是没拷回来的唯一副本
+            if(errors.count>errBefore)
+                LCUC_LOG(@"restore root %@ copy errors, mirror delete skipped",bName);
+            else if([mapCount[mapped] unsignedIntegerValue]==1)
+                LCUCBackupMirrorDeleteExcl(src,curByName[mapped],folder,bName,manifest[@"exclusions"],mapping);
+            else LCUC_LOG(@"restore root %@ -> %@ shared target, mirror delete skipped",bName,mapped);
+            [restoredRoots addObject:@[mapped,curByName[mapped]]];
+        }
+        [prog updateStage:LCUC_L(@"同步设置…") fraction:0.94
+            files:files totalFiles:mf bytes:bytes totalBytes:mb current:nil eta:NO];
+        NSUInteger prefs=LCUCBackupSyncPrefs(restoredRoots);
+        [prog updateStage:LCUC_L(@"导入钥匙串…") fraction:0.97
+            files:files totalFiles:mf bytes:bytes totalBytes:mb current:nil eta:NO];
+        NSUInteger kcOk=0,kcFail=0,kcFallback=0;
+        NSData *kcd=isZip?[zr dataForEntry:[zr entryNamed:@"keychain.json"] maxSize:64*1024*1024]
+            :[NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"keychain.json"]];
+        if(kcd){
+            id dump=[NSJSONSerialization JSONObjectWithData:kcd options:0 error:nil];
+            if([dump isKindOfClass:NSDictionary.class]){
+                NSDictionary *r=LCUCKeychainImport(dump);
+                kcOk=[r[@"ok"] unsignedIntegerValue]; kcFail=[r[@"failed"] unsignedIntegerValue];
+                kcFallback=[r[@"fallback"] unsignedIntegerValue];
+            }else kcFail=1;
+        }
+        for(NSDictionary *e in errors)LCUC_LOG(@"restore FAILED file %@",LCUCBackupErrText(e));
+        LCUC_LOG(@"restore done files=%llu bytes=%llu errors=%lu prefs=%lu keychain=%lu/%lu fallback=%lu",
+            files,bytes,(unsigned long)errors.count,(unsigned long)prefs,
+            (unsigned long)kcOk,(unsigned long)kcFail,(unsigned long)kcFallback);
+        [prog finish:^{
+            [self cleanupPendingTemp];
+            if(scoped)[url stopAccessingSecurityScopedResource];
+                UIAlertController *done=[UIAlertController alertControllerWithTitle:
+                    errors.count?LCUC_L(@"恢复完成（有失败）"):LCUC_L(@"恢复完成")
+                    message:[NSString stringWithFormat:LCUC_L(@"%llu 个文件已恢复%@，钥匙串 %lu 项%@%@。点好退出 LiveContainer，重新打开即与备份时一致。%@"),
+                        files,errors.count?[NSString stringWithFormat:LCUC_L(@"，%lu 个失败"),
+                            (unsigned long)errors.count]:@"",
+                        (unsigned long)kcOk,
+                        kcFail?[NSString stringWithFormat:LCUC_L(@"，%lu 项失败"),(unsigned long)kcFail]:@"",
+                        kcFallback?[NSString stringWithFormat:LCUC_L(@"（%lu 项退到默认组）"),
+                            (unsigned long)kcFallback]:@"",
+                        errors.count?LCUC_L(@"\n失败项可重新打开后再次恢复同一份备份重试。"):@""]
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [done addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a){ exit(0); }]];
+                [self presentViewController:done animated:YES completion:nil];
+        }];
+    });
+}
+- (void)chooseFullLogRedacted:(void(^)(BOOL))done{
+    UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"全量日志")
+        message:LCUC_L(@"发给开发者建议用脱敏版") preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"脱敏") style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a){ if(done)done(YES); }]];
+    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"不脱敏") style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *a){ if(done)done(NO); }]];
+    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    UIViewController *top=self.navigationController.topViewController?:self;
+    ac.popoverPresentationController.sourceView=top.view;
+    ac.popoverPresentationController.sourceRect=CGRectMake(CGRectGetMidX(top.view.bounds),CGRectGetMidY(top.view.bounds),1,1);
+    ac.popoverPresentationController.permittedArrowDirections=0;
+    [top presentViewController:ac animated:YES completion:nil];
+}
+- (void)showFullLogOptions{
+    __weak typeof(self) ws=self;
+    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"全量日志");
+    vc.sections=@[
+      @{@"title":LCUC_L(@"全量日志"),@"desc":LCUC_L(@"含状态快照与全部记录，杀后台也保留"),@"rows":@[
+        @{@"icon":@"doc.text",@"color":UIColor.systemBlueColor,@"title":LCUC_L(@"查看"),
+          @"chevron":@YES,@"action":^{ [ws showFullLogViewer]; }},
+        @{@"icon":@"doc.on.doc",@"color":UIColor.systemGreenColor,@"title":LCUC_L(@"复制"),
+          @"action":^{ [ws chooseFullLogRedacted:^(BOOL red){
+              [ws withFullLogText:red done:^(NSString *t){
+                  UIPasteboard.generalPasteboard.string=t;
+                  id top=ws.navigationController.topViewController;
+                  if([top respondsToSelector:@selector(showFeedback:)])
+                      [top performSelector:@selector(showFeedback:) withObject:LCUC_L(@"已复制")]; }]; }]; }},
+        @{@"icon":@"square.and.arrow.up",@"color":UIColor.systemIndigoColor,@"title":LCUC_L(@"导出文件"),
+          @"action":^{ [ws chooseFullLogRedacted:^(BOOL red){ [ws exportFullLog:red]; }]; }},
+      ]}];
+    [self.navigationController pushViewController:vc animated:YES];
+}
+- (void)exportFullLog:(BOOL)redacted{
+    [self withFullLogText:redacted done:^(NSString *t){
+        NSString *dir=[LCUCFullLogDir() stringByAppendingPathComponent:@"export"];
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        for(NSString *old in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]?:@[])
+            [NSFileManager.defaultManager removeItemAtPath:[dir stringByAppendingPathComponent:old] error:nil]; // 只留最新一份导出
+        NSString *path=[dir stringByAppendingPathComponent:LCUCFullLogExportName(redacted,NSDate.date)];
+        [t writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        UIActivityViewController *share=[[UIActivityViewController alloc]
+            initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+        share.popoverPresentationController.sourceView=self.view;
+        share.popoverPresentationController.sourceRect=CGRectMake(CGRectGetMidX(self.view.bounds),CGRectGetMidY(self.view.bounds),1,1);
+        share.popoverPresentationController.permittedArrowDirections=0;
+        [self presentViewController:share animated:YES completion:nil];
+    }];
+}
+- (void)showFullLogViewer{
+    UIViewController *vc=[UIViewController new]; vc.title=LCUC_L(@"全量日志");
+    vc.view.backgroundColor=LCUCPageBackground();
+    UITextView *tv=[[UITextView alloc] initWithFrame:vc.view.bounds];
+    tv.editable=NO; tv.font=[UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    tv.textColor=LCUCColorRowTitle(); tv.backgroundColor=LCUCPageBackground();
+    tv.textContainerInset=UIEdgeInsetsMake(16,12,32,12);
+    tv.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+    [vc.view addSubview:tv];
+    __weak UITextView *wtv=tv;
+    vc.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:LCUC_L(@"复制")
+        style:UIBarButtonItemStylePlain target:self action:@selector(copyFullLogFromViewer:)];
+    vc.navigationItem.largeTitleDisplayMode=UINavigationItemLargeTitleDisplayModeNever;
+    [self.navigationController pushViewController:vc animated:YES];
+    [self withFullLogText:YES done:^(NSString *t){ wtv.text=t.length?t:LCUC_L(@"尚无全量日志记录。"); }];
+}
+- (void)copyFullLogFromViewer:(UIBarButtonItem*)item{
+    [self chooseFullLogRedacted:^(BOOL red){
+        [self withFullLogText:red done:^(NSString *t){ UIPasteboard.generalPasteboard.string=t; }]; }];
 }
 - (void)showDiag{
     UIViewController *vc=[UIViewController new]; vc.title=LCUC_L(@"诊断信息"); vc.view.backgroundColor=LCUCPageBackground();
@@ -3896,13 +5734,15 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
         if([e[@"type"] isEqualToString:@"app"])
             [msg appendFormat:LCUC_L(@"%@（App 忽略）\n"),e[@"appName"]];
         else
-            [msg appendFormat:LCUC_L(@"%@（版本忽略 %@）\n"),e[@"appName"],e[@"version"]];
+            [msg appendFormat:LCUC_L(@"%@（版本忽略 %@）\n"),e[@"appName"],
+                LCUCShortVersionForDisplay(e[@"version"])];
     }
     UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"忽略列表") message:msg preferredStyle:UIAlertControllerStyleAlert];
     for(NSDictionary *e in entries){
         NSString *bid=e[@"bid"]; BOOL isApp=[e[@"type"] isEqualToString:@"app"];
         NSString *title=isApp?[NSString stringWithFormat:LCUC_L(@"取消 App 忽略：%@"),e[@"appName"]]
-                             :[NSString stringWithFormat:LCUC_L(@"恢复提醒：%@ %@"),e[@"appName"],e[@"version"]];
+                             :[NSString stringWithFormat:LCUC_L(@"恢复提醒：%@ %@"),e[@"appName"],
+                                 LCUCShortVersionForDisplay(e[@"version"])];
         [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
             if(isApp){ // 取消后按状态回绑定页对应区
                 NSMutableDictionary *cd=[SafeDict(LCUCDetectValue(kCandidates)) mutableCopy];
@@ -4060,6 +5900,7 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
     if(item==13)[self testNotification];
     if(item==14)[self showDiag];
     if(item==30)[self confirmResetDefaults];
+    if(item==31)[self showBackupOptions];
     if(item==15)CheckUpdates(YES,@"手动",^{ [self reload]; });
     if(item==16){
         LCUCThemeSettingsVC *appearance=[LCUCThemeSettingsVC new];
@@ -4469,8 +6310,13 @@ static NSString *LCUCMyGuestUUID(void){
 }
 static void LCUCFrontDarwinCallback(CFNotificationCenterRef c,void *o,CFStringRef n,const void *obj,CFDictionaryRef i){
     dispatch_async(dispatch_get_main_queue(),^{
-        id mgr=[NSClassFromString(@"LCUCManager") performSelector:@selector(shared)];
-        [mgr performSelector:@selector(petFrontTick)];
+        // 防新旧两份 dylib 混装：旧版 LCUCManager 类先注册时，
+        // NSClassFromString 拿到的是没有 petFrontTick 的旧类，直接 perform 会崩。
+        @try{
+            id mgr=[NSClassFromString(@"LCUCManager") performSelector:@selector(shared)];
+            if([mgr respondsToSelector:@selector(petFrontTick)])
+                [mgr performSelector:@selector(petFrontTick)];
+        }@catch(NSException *e){}
     });
 }
 @interface LCUCManager : NSObject <UIGestureRecognizerDelegate,UIAdaptivePresentationControllerDelegate>
@@ -5803,7 +7649,8 @@ static void LCUCRefreshFinish(id self,SEL _cmd,NSString *error){
 }
 static BOOL (*origBGPermissible)(id,SEL,NSString*);
 static BOOL LCUCBGPermissible(id self,SEL _cmd,NSString *identifier){
-    if([identifier isEqualToString:kBGTaskId])return YES;
+    if([identifier isEqualToString:kBGTaskId]||
+       [identifier isEqualToString:kBGBackupTaskId])return YES;
     return origBGPermissible?origBGPermissible(self,_cmd,identifier):NO;
 }
 static void LCUCBGInstallConstructorHooks(BOOL guest,BOOL sideStore,
@@ -5837,6 +7684,33 @@ static void LCUCBGInstallConstructorHooks(BOOL guest,BOOL sideStore,
             registerForTaskWithIdentifier:kBGTaskId
             usingQueue:dispatch_get_global_queue(QOS_CLASS_UTILITY,0)
             launchHandler:^(BGTask *task){ LCUCBGHandleTask((BGAppRefreshTask*)task); }];
+        BOOL okBackup=[[BGTaskScheduler sharedScheduler]
+            registerForTaskWithIdentifier:kBGBackupTaskId
+            usingQueue:dispatch_get_global_queue(QOS_CLASS_UTILITY,0)
+            launchHandler:^(BGTask *task){
+                LCUC_LOG(@"backup bg processing fired");
+                __block BOOL completed=NO;
+                void (^completeOnce)(BOOL)=^(BOOL success){
+                    @synchronized(task){ if(completed)return; completed=YES; }
+                    [task setTaskCompletedWithSuccess:success];
+                };
+                task.expirationHandler=^{ LCUCBackupSubmitBGTask(); completeOnce(NO); };
+                NSDictionary *cp=LCUCBackupLoadCheckpoint();
+                if(!cp){ completeOnce(YES); return; }
+                LCUCSettingsVC *vc=[LCUCSettingsVC new];
+                [vc runBackupTo:cp[@"folder"] scoped:nil scopedOn:NO
+                   overwriteOld:cp[@"oldPaths"] resume:cp];
+                // runBackup 异步跑；BG 任务保持到 checkpoint 清除或超时
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+                    for(int i=0;i<600;i++){
+                        if(!LCUCBackupLoadCheckpoint()){ completeOnce(YES); return; }
+                        [NSThread sleepForTimeInterval:5];
+                    }
+                    LCUCBackupSubmitBGTask(); completeOnce(NO);
+                });
+            }];
+        LCUC_LOG(@"backup bg register ok=%d id=%@",okBackup,kBGBackupTaskId);
+        if(LCUCBackupLoadCheckpoint())LCUCBackupSubmitBGTask();
         gBGSchedulerRegistered=ok;
         gBGRegisterDetail=[NSString stringWithFormat:@"register ok=%d registryHook=%d permitted=%@",
             ok,hookOk,permitted?:@"(none)"];
@@ -6070,6 +7944,7 @@ static void LCUCInitHost(void){
         [NSNotificationCenter.defaultCenter addObserverForName:@"LCUCFloatStateChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
             @try{[LCUCManager.shared refreshFloatState];}@catch(NSException *e){}}];
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
+            LCUC_LOG(@"lifecycle didEnterBackground"); LCUCFullLogSync();
             [LCUCManager.shared stopFloatAnimations];
             SyncAppBadge(); // 退后台再标记 LC 图标，有更新必有角标
             [UD() synchronize];
@@ -6093,6 +7968,7 @@ static void LCUCInitHost(void){
             MaybeAutoCheck(LCUC_L(@"回前台"),nil);
         }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
+            LCUC_LOG(@"lifecycle willResignActive"); LCUCFullLogSync();
             [LCUCManager.shared petHideForResign:@"host-resign"]; // 切去 guest 时主页宠物消失，不双显
         }];
         [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
@@ -6123,7 +7999,18 @@ static void LCUCInitHost(void){
     });
 }
 
+static NSUncaughtExceptionHandler *gPrevExceptionHandler;
+static void LCUCExceptionHandler(NSException *e){
+    if(gFullLogEnabled){
+        LCUCFullLogAppendSync([NSString stringWithFormat:@"UNCAUGHT EXCEPTION %@ %@\n%@",
+            e.name,e.reason,[e.callStackSymbols componentsJoinedByString:@"\n"]],YES);
+        LCUCFullLogSync();
+    }
+    if(gPrevExceptionHandler)gPrevExceptionHandler(e);
+}
 __attribute__((constructor)) static void LCUCInit(void){
+    gPrevExceptionHandler=NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(LCUCExceptionHandler);
     // 后台零启动（0.9.7 重大修复）：旧版 constructor 无条件全量初始化——
     // 快捷指令/AppIntent 后台拉起 LiveContainer 主进程时，宠物重试、0.5s 认领 timer、
     // LoadCache、banner 类扫描、通知 delegate、6s 后联网检测全在后台跑；
@@ -6137,6 +8024,7 @@ __attribute__((constructor)) static void LCUCInit(void){
     NSInteger state=LCUCAppStateSignal();
     BOOL lcSignal=LCUCHasLCSignal();
     LCUCInitDecision decision=LCUCInitDecisionForSignals(guest,sideStore,liveProcess,extension,lcSignal,state);
+    gFullLogEnabled=(decision!=LCUCInitInert);
     LCUC_LOG(@"init policy decision=%@ process=%@ bundle=%@ state=%ld guest=%d sideStore=%d liveProcess=%d extension=%d lcSignal=%d",
              LCUCInitDecisionName(decision),
              NSProcessInfo.processInfo.processName?:@"?",

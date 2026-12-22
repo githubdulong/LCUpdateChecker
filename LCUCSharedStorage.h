@@ -102,6 +102,22 @@ static inline NSUserDefaults *UD(void) {
     return shared;
 }
 
+
+// 隐藏功能只在本次进程内有效：杀掉 LC 重进自动关闭、彩色备份入口消失，
+// 须连点版本号 5 次重新开启；旧版持久化值首次读时清除。切后台不杀保持。
+static BOOL gLCUCHiddenSessionOn = NO;
+static inline BOOL LCUCHiddenOn(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if ([UD() objectForKey:@"LCUC.hiddenFeatures"]) {
+            [UD() removeObjectForKey:@"LCUC.hiddenFeatures"];
+            [UD() synchronize];
+        }
+    });
+    return gLCUCHiddenSessionOn;
+}
+static inline void LCUCHiddenSetOn(BOOL on) { (void)LCUCHiddenOn(); gLCUCHiddenSessionOn = on; }
+
 // 跨进程共享文件：guest(LiveProcess) 里 lcSharedDefaults 可能为空、UD() 读不到本体设置，
 // guest 读不到本体设置就是这个原因。关键宠物设置/认领心跳走共享 plist 文件，
 // AppGroup 与 LC Documents 双写双读（取较新一份），本体与 guest 都能到达。

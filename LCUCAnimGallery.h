@@ -873,7 +873,7 @@ static void AnimFetchCatalog(NSInteger p,void(^done)(NSArray<NSDictionary*>*item
                 id root=(!err&&code==200&&data.length)
                     ?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
                 NSMutableSet *seen=[NSMutableSet set];
-                for(id entry in SafeArray(root).reverseObjectEnumerator){ // 新动画在前、旧版在后（catalog 追加顺序倒序展示）
+                for(id entry in SafeArray(root)){
                     NSDictionary *e=SafeDict(entry); if(!e.count)continue;
                     NSString *aid=SafeString(e[@"id"]);
                     NSString *titleZh=SafeString(e[@"title"]);

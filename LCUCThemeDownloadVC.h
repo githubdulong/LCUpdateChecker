@@ -282,11 +282,15 @@
     return [_downloadedKeys containsObject:key];
 }
 - (BOOL)_isUsing:(NSDictionary *)item {
+    // 共享表优先：guest 进程本进程 UD 可能是旧值，使用中对勾会不显示
     NSInteger s = [self _src];
-    if (s == 0 || s == 3) return [UD() integerForKey:@"LCUC.floatStyle"] == 8 &&
+    id styleV = LCUCSharedOrUDValue(@"LCUC.floatStyle");
+    NSInteger style = [styleV isKindOfClass:NSNumber.class] ? [styleV integerValue] : 9;
+    if (s == 0 || s == 3) return style == 8 &&
         [LCUCSelectedPermittedThemeId() isEqual:item[@"id"]];
-    NSString *sel = [UD() stringForKey:@"LCUC.animSelected"];
-    return [UD() integerForKey:@"LCUC.floatStyle"] == 6 &&
+    id selV = LCUCSharedOrUDValue(@"LCUC.animSelected");
+    NSString *sel = [selV isKindOfClass:NSString.class] ? selV : nil;
+    return style == 6 &&
         [sel isEqual:[NSString stringWithFormat:@"%@:%@", AnimProjectKey([self _animProjectForSource:s]), item[@"id"]]];
 }
 
