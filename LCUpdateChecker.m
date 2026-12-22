@@ -24,6 +24,7 @@
 #import "LCUCVersionMapPolicy.h"
 #import "LCUCGuestCheckPolicy.h"
 #import "LCUCAuditPolicy.h"
+#import "LCUCUpdateQueuePolicy.h"
 #import "LCUCFullLog.h"
 #import "LCUCProgress.h"
 #import "LCUCBackup.h"
@@ -35,7 +36,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.22"
+#define LCUC_VERSION @"0.9.23"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -2389,12 +2390,26 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
 @property UILabel *statusLabel; @property UIProgressView *progress;
 @property NSURLSession *session; @property NSURLSessionDownloadTask *task; @property BOOL handled; @property BOOL cancelled;
 @property BOOL noRetry; @property BOOL localSamePath;
+// 一键更新队列：queueUpdates 非空即队列模式。先顺序下载全部（失败跳过），
+// 再依次交 LC 安装（等版本变化/用户继续，不叠弹窗），最后汇总。
+@property NSArray<LCUCUpdate*> *queueUpdates;
+@property NSInteger queueIndex, installIndex;
+@property NSMutableDictionary *queueFiles;    // bundleId -> NSURL
+@property NSMutableArray *queueFailures;      // "App名：原因"
+@property NSMutableArray *queueInstalled;     // 已交 LC 安装的 App 名
+@property BOOL queueInstalling;
+- (void)queueAdvanceDownload;
+- (void)queueBeginInstall;
+- (void)queueHandNextInstall;
+- (void)queueFinishSummary;
 @end
 @implementation LCUCDownloadVC
 - (void)viewDidLoad{
     [super viewDidLoad];
     self.view.backgroundColor=LCUCPageBackground();
-    self.title=[NSString stringWithFormat:LCUC_L(@"更新 %@"),self.update.appName];
+    self.title=self.queueUpdates.count
+        ?[NSString stringWithFormat:LCUC_L(@"一键更新（%lu 个）"),(unsigned long)self.queueUpdates.count]
+        :[NSString stringWithFormat:LCUC_L(@"更新 %@"),self.update.appName];
     self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:LCUC_L(@"取消") style:UIBarButtonItemStylePlain target:self action:@selector(cancel)];
     self.statusLabel=[UILabel new];
     self.statusLabel.numberOfLines=0; self.statusLabel.textAlignment=NSTextAlignmentCenter;
@@ -2418,7 +2433,87 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
         [self.progress.heightAnchor constraintEqualToConstant:4]]];
     [self start];
 }
-- (void)cancel{ self.cancelled=YES; self.handled=YES; [self.task cancel]; [self.session invalidateAndCancel]; [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)cancel{ self.cancelled=YES; self.handled=YES; [self.task cancel]; [self.session invalidateAndCancel];
+    if(self.queueUpdates.count){ [self queueFinishSummary]; return; }
+    [self dismissViewControllerAnimated:YES completion:nil]; }
+// 队列：下载完/失败后推进到下一个；全部下载完进安装阶段
+- (void)queueAdvanceDownload{
+    NSInteger next=LCUCQueueNextIndex(self.queueIndex,(NSInteger)self.queueUpdates.count,self.cancelled);
+    if(next<0){ if(!self.cancelled)[self queueBeginInstall]; return; }
+    self.queueIndex=next; self.update=self.queueUpdates[next];
+    self.attempt=0; self.noRetry=NO; self.localSamePath=NO; self.handled=NO;
+    [self start];
+}
+- (void)queueBeginInstall{
+    self.queueInstalling=YES; self.installIndex=-1;
+    if(!self.queueFiles.count){ [self queueFinishSummary]; return; }
+    self.statusLabel.text=LCUC_L(@"下载完成，正在依次交给 LiveContainer 安装…");
+    [self queueHandNextInstall];
+}
+- (void)queueHandNextInstall{
+    // 找下一个已下载成功的
+    NSInteger i=self.installIndex;
+    LCUCUpdate *up=nil; NSURL *file=nil;
+    while((i=LCUCQueueNextIndex(i,(NSInteger)self.queueUpdates.count,self.cancelled))>=0){
+        up=self.queueUpdates[i]; file=self.queueFiles[up.bundleId];
+        if(file)break; up=nil;
+    }
+    self.installIndex=i;
+    if(!up||!file){ [self queueFinishSummary]; return; }
+    [self.queueInstalled addObject:up.appName?:@""];
+    LCUC_LOG(@"queue install %ld/%lu %@",(long)(i+1),(unsigned long)self.queueUpdates.count,up.appName);
+    // 先关本页再交 LC（安装弹窗不叠加），交完轮询已安装版本变化再回本页继续
+    UIViewController *presenter=self.navigationController?:self;
+    [presenter dismissViewControllerAnimated:YES completion:^{
+        MarkVersionMapHandedToInstall(up.bundleId);
+        HandToLCInstall(file);
+        __block NSInteger waited=0;
+        __block void (^poll)(void);
+        poll=^{
+            if(self.cancelled)return;
+            waited+=2;
+            RevalidateUpdatesAgainstInstalled(@"一键更新安装后",YES);
+            BOOL done=!gUpdates[up.bundleId];
+            if(done||waited>=120){
+                // 回到队列页继续下一个（用户取消安装则超时回来，可点取消停队列）
+                UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:self];
+                LCUCApplyAppearance(nav); nav.modalPresentationStyle=UIModalPresentationPageSheet;
+                self.statusLabel.text=[NSString stringWithFormat:
+                    LCUC_L(@"已交给 LiveContainer 安装 %@（%ld/%lu）\n确认安装后自动继续下一个；若已取消，可点左上角取消停止队列"),
+                    up.appName,(long)(self.installIndex+1),(unsigned long)self.queueUpdates.count];
+                [TopVC() presentViewController:nav animated:YES completion:^{
+                    if(done)[self queueHandNextInstall];
+                    else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),
+                        dispatch_get_main_queue(),^{ if(!self.cancelled)[self queueHandNextInstall]; });
+                }];
+            }else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),
+                dispatch_get_main_queue(),poll);
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),poll);
+    }];
+}
+- (void)queueFinishSummary{
+    NSDictionary *s=LCUCQueueSummary((NSInteger)self.queueUpdates.count,
+        (NSInteger)self.queueInstalled.count,(NSInteger)self.queueFailures.count,self.cancelled);
+    NSMutableString *msg=[NSMutableString stringWithFormat:
+        LCUC_L(@"共 %ld 个：已交安装 %ld 个，失败 %ld 个%@"),
+        (long)[s[@"total"] integerValue],(long)[s[@"succeeded"] integerValue],
+        (long)[s[@"failed"] integerValue],
+        self.cancelled?LCUC_L(@"（已取消，未处理的跳过）"):@""];
+    if(self.queueFailures.count)
+        [msg appendFormat:@"\n\n%@",[self.queueFailures componentsJoinedByString:@"\n"]];
+    LCUC_LOG(@"queue summary %@",msg);
+    UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"一键更新完成")
+        message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel
+        handler:^(UIAlertAction *a){
+            UIViewController *p=self.navigationController?:self;
+            if(p.presentingViewController)[p dismissViewControllerAnimated:YES completion:nil];
+        }]];
+    LCUCApplyAppearance(ac);
+    UIViewController *host=self.view.window?self:TopVC();
+    [host presentViewController:ac animated:YES completion:nil];
+}
 - (void)start{
     if(self.cancelled)return;
     self.handled=NO;
@@ -2549,6 +2644,15 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
             preBuild=a[@"build"];break;}
     RecordVersionMapPending(self.update.bundleId,self.update.latestVersion,ipaVer,
                             SafeString(info[@"CFBundleVersion"]),installedVer,preBuild);
+    if(self.queueUpdates.count){ // 队列：先存文件顺序下完，安装阶段再依次交 LC
+        self.queueFiles[self.update.bundleId]=fileURL;
+        [self.session finishTasksAndInvalidate];
+        self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"%@ 下载完成（%ld/%lu）"),
+            self.update.appName,(long)(self.queueIndex+1),(unsigned long)self.queueUpdates.count];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),
+            dispatch_get_main_queue(),^{ if(!self.cancelled)[self queueAdvanceDownload]; });
+        return;
+    }
     self.statusLabel.text=LCUC_L(@"下载完成，正在交给 LiveContainer 安装…");
     self.progress.progress=1;
     [self.session finishTasksAndInvalidate];
@@ -2561,6 +2665,13 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
     if(!self.noRetry&&self.attempt<3){ // 自动重试 2 次（错包等确定性失败不重试）
         self.statusLabel.text=[NSString stringWithFormat:LCUC_L(@"%@\n正在自动重试…"),msg];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,1500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{ if(!self.cancelled)[self start]; });
+        return;
+    }
+    if(self.queueUpdates.count){ // 队列单个失败跳过继续，最后汇总
+        [self.queueFailures addObject:[NSString stringWithFormat:@"%@：%@",self.update.appName,msg]];
+        LCUC_LOG(@"queue skip %@ %@",self.update.appName,msg);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),
+            dispatch_get_main_queue(),^{ if(!self.cancelled)[self queueAdvanceDownload]; });
         return;
     }
     UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"下载失败") message:msg preferredStyle:UIAlertControllerStyleAlert];
@@ -2590,6 +2701,18 @@ static void StartUpdateDownload(LCUCUpdate *up){
         return;
     }
     LCUCDownloadVC *vc=[LCUCDownloadVC new]; vc.update=up;
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:vc];
+    LCUCApplyAppearance(nav);
+    nav.modalPresentationStyle=UIModalPresentationPageSheet;
+    [TopVC() presentViewController:nav animated:YES completion:nil];
+}
+static void StartUpdateQueue(NSArray<LCUCUpdate*> *updates){
+    if(!updates.count)return;
+    LCUCDownloadVC *vc=[LCUCDownloadVC new];
+    vc.queueUpdates=updates; vc.queueIndex=0; vc.update=updates.firstObject;
+    vc.queueFiles=[NSMutableDictionary dictionary];
+    vc.queueFailures=[NSMutableArray array];
+    vc.queueInstalled=[NSMutableArray array];
     UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:vc];
     LCUCApplyAppearance(nav);
     nav.modalPresentationStyle=UIModalPresentationPageSheet;
@@ -3278,6 +3401,74 @@ static UIImage *LCUCRoundIcon(NSString *symbol,UIColor *color){
     UIImage *img=UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext();
     if(img)cache[key]=img; return img;
 }
+// 真实 App 图标：按 Info.plist CFBundleIcons 声明找图标文件，兜底扫包内
+// AppIcon*.png；29pt 圆角原色（不 tint）。Assets.car-only 的包读不到返回 nil，
+// 调用方用占位。结果缓存，调用方在后台队列加载别卡列表。
+static UIImage *LCUCAppIconImage(NSString *appPath){
+    if(!appPath.length)return nil;
+    static NSMutableDictionary *cache; static dispatch_once_t once;
+    dispatch_once(&once,^{cache=[NSMutableDictionary dictionary];});
+    @synchronized(cache){ if(cache[appPath])return cache[appPath]==NSNull.null?nil:cache[appPath]; }
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:
+        [appPath stringByAppendingPathComponent:@"Info.plist"]];
+    NSMutableArray *bases=[NSMutableArray array];
+    NSDictionary *icons=[info[@"CFBundleIcons"] isKindOfClass:NSDictionary.class]?info[@"CFBundleIcons"]:nil;
+    NSDictionary *primary=[icons[@"CFBundlePrimaryIcon"] isKindOfClass:NSDictionary.class]
+        ?icons[@"CFBundlePrimaryIcon"]:nil;
+    for(id v in @[primary[@"CFBundleIconFiles"]?:@[],info[@"CFBundleIconFiles"]?:@[]])
+        if([v isKindOfClass:NSArray.class])for(id n in v)
+            if([n isKindOfClass:NSString.class])[bases addObject:n];
+    if([primary[@"CFBundleIconName"] isKindOfClass:NSString.class])
+        [bases addObject:primary[@"CFBundleIconName"]];
+    NSMutableArray *candidates=[NSMutableArray array];
+    for(NSString *base in bases){
+        NSString *stem=[base stringByDeletingPathExtension];
+        for(NSString *suffix in @[@"@3x.png",@"@2x.png",@".png",@"@3x.jpg",@"@2x.jpg",@".jpg"])
+            [candidates addObject:[stem stringByAppendingString:suffix]];
+        [candidates addObject:base];
+    }
+    NSString *found=nil;
+    for(NSString *name in candidates){
+        NSString *p=[appPath stringByAppendingPathComponent:name];
+        if([fm fileExistsAtPath:p]){found=p;break;}
+    }
+    if(!found){ // 兜底：包内 AppIcon/Icon 开头的 png，优先大尺寸命名、再按文件大小
+        NSMutableArray *scan=[NSMutableArray array];
+        for(NSString *name in [fm contentsOfDirectoryAtPath:appPath error:nil]?:@[]){
+            NSString *low=name.lowercaseString;
+            if(![low hasSuffix:@".png"])continue;
+            if([low hasPrefix:@"appicon"]||[low hasPrefix:@"icon"])
+                [scan addObject:name];
+        }
+        [scan sortUsingComparator:^NSComparisonResult(NSString *a,NSString *b){
+            int sa=0,sb=0;
+            for(NSString *k in @[@"180",@"167",@"152",@"120",@"87",@"80",@"60",@"40"]){
+                if([a containsString:k])sa=MAX(sa,k.intValue);
+                if([b containsString:k])sb=MAX(sb,k.intValue);
+            }
+            if(sa!=sb)return sa>sb?NSOrderedAscending:NSOrderedDescending;
+            unsigned long long fa=[[fm attributesOfItemAtPath:
+                [appPath stringByAppendingPathComponent:a] error:nil] fileSize];
+            unsigned long long fb=[[fm attributesOfItemAtPath:
+                [appPath stringByAppendingPathComponent:b] error:nil] fileSize];
+            return fa>fb?NSOrderedAscending:(fa<fb?NSOrderedDescending:NSOrderedSame);
+        }];
+        if(scan.count)found=[appPath stringByAppendingPathComponent:scan.firstObject];
+    }
+    UIImage *raw=found?[UIImage imageWithContentsOfFile:found]:nil;
+    UIImage *img=nil;
+    if(raw){
+        CGSize sz=CGSizeMake(29,29);
+        UIGraphicsBeginImageContextWithOptions(sz,NO,0);
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0,0,29,29) cornerRadius:7] addClip];
+        [raw drawInRect:CGRectMake(0,0,29,29)];
+        img=UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext();
+        img=[img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    }
+    @synchronized(cache){ cache[appPath]=img?:NSNull.null; }
+    return img;
+}
 // 备份/恢复/校验进度卡：iOS 原生风格居中卡片，进度条+百分比+文件/大小+
 // 已用/预计剩余。更新可从后台线程调用，内部节流 150ms 并切主线程；
 // 1 秒定时器让已用时间在钥匙串/校验等无字节进度阶段也持续走。
@@ -3525,7 +3716,10 @@ static NSAttributedString *LCUCGradientText(NSString *text){
     }
     c.detailTextLabel.font=LCUCFontRowDetail(); c.detailTextLabel.textColor=LCUCColorRowDetail();
     c.detailTextLabel.text=r[@"detail"];
-    c.imageView.image=r[@"icon"]?LCUCRoundIcon(r[@"icon"],r[@"color"]?:UIColor.systemBlueColor):nil;
+    c.imageView.image=[r[@"image"] isKindOfClass:UIImage.class]?r[@"image"]
+        :(r[@"icon"]?LCUCRoundIcon(r[@"icon"],r[@"color"]?:UIColor.systemBlueColor):nil);
+    c.imageView.contentMode=UIViewContentModeScaleAspectFill;
+    c.imageView.layer.cornerRadius=7; c.imageView.layer.masksToBounds=YES;
     c.accessoryType=[r[@"chevron"] boolValue]?UITableViewCellAccessoryDisclosureIndicator:UITableViewCellAccessoryNone;
     c.selectionStyle=r[@"action"]?UITableViewCellSelectionStyleDefault:UITableViewCellSelectionStyleNone;
     // 开关/勾选/输入行（排除项与 WebDAV 配置共用，cell 复用先清旧控件）
@@ -3636,6 +3830,15 @@ static NSArray *LCUCBackupRoots(void){ // @[名称, 路径]
     }
     return dedup;
 }
+// 是否二合一（带 SideStore）：内置 SideStore 类或 SideStore AppGroup 容器存在。
+// 单 LiveContainer 时备份照常（备 LC 全部数据），名称自适应为 LiveContainer 备份。
+static BOOL LCUCBackupHasSideStore(void){
+    if(NSClassFromString(@"SideStoreSupport.RefreshHandler"))return YES;
+    for(NSArray *root in LCUCBackupRoots())
+        if([root[0] isEqual:@"AppGroup-SideStore"])return YES;
+    return NO;
+}
+static NSString *LCUCBackupTitle(void){return LCUC_L(LCUCBackupTitleKey(LCUCBackupHasSideStore()));}
 
 // ---- 备份排除项：缓存/tmp 开关 + 按 App 勾选（默认全关=全量备份）----
 // App 映射：本体 Documents/Applications 或 AppGroup LiveContainer[/Shared]/Applications；
@@ -3703,6 +3906,7 @@ static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,da
                         @"name":SafeString(info[@"CFBundleDisplayName"])?:SafeString(info[@"CFBundleName"])
                             ?:[name stringByDeletingPathExtension],
                         @"prefixes":[NSMutableArray array],@"paths":[NSMutableArray array],
+                        @"appPath":appPath,
                         @"dataConfirmed":@NO} mutableCopy];
                     byBid[bid]=entry; [order addObject:entry];
                 }
@@ -4074,7 +4278,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
 - (NSInteger)numberOfSectionsInTableView:(UITableView*)t{return 9;}
 - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{
     if(s<0||s>=(NSInteger)self.sectionItems.count)return 0;
-    return s==1?MAX((NSInteger)gUpdates.count,1):(NSInteger)[self.sectionItems[s] count];
+    return s==1?(gUpdates.count?(NSInteger)gUpdates.count+1:1):(NSInteger)[self.sectionItems[s] count];
 }
 - (UIView*)tableView:(UITableView*)t viewForHeaderInSection:(NSInteger)s{
     if(s>=7)return [UIView new]; // 恢复默认/本体更新单独卡，无分组头
@@ -4113,7 +4317,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     c.selectionStyle=UITableViewCellSelectionStyleDefault;
     [[c.contentView viewWithTag:79] setHidden:YES];
     if(item>=0&&item<100){
-        static NSArray *titles; static NSInteger titlesLang=-1; if(!titles||titlesLang!=LCUCLanguage()){titlesLang=LCUCLanguage();titles=@[LCUC_L(@"启用更新检测"),LCUC_L(@"触发方式"),LCUC_L(@"触发指数"),LCUC_L(@"检测间隔"),LCUC_L(@"检测范围"),LCUC_L(@"本地检测（IPA/本地源）"),@"GitHub Token",LCUC_L(@"验证 Token / 额度"),LCUC_L(@"源管理"),LCUC_L(@"GitHub 绑定"),LCUC_L(@"忽略列表"),LCUC_L(@"红点样式"),LCUC_L(@"更新通知"),LCUC_L(@"测试通知"),LCUC_L(@"诊断信息"),LCUC_L(@"立即检测"),LCUC_L(@"宠物形象"),LCUC_L(@"自定义形象地址"),LCUC_L(@"桌面宠物大小"),LCUC_L(@"靠边后透明度"),LCUC_L(@"靠边隐藏延迟"),LCUC_L(@"探头间隔"),LCUC_L(@"检查本体更新"),LCUC_L(@"内置大源聚合"),LCUC_L(@"退出安全模式"),@"",@"",@"",LCUC_L(@"语言"),LCUC_L(@"显示模式"),LCUC_L(@"恢复默认设置"),LCUC_L(@"SideStore+LiveContainer 备份")];}
+        static NSArray *titles; static NSInteger titlesLang=-1; if(!titles||titlesLang!=LCUCLanguage()){titlesLang=LCUCLanguage();titles=@[LCUC_L(@"启用更新检测"),LCUC_L(@"触发方式"),LCUC_L(@"触发指数"),LCUC_L(@"检测间隔"),LCUC_L(@"检测范围"),LCUC_L(@"本地检测（IPA/本地源）"),@"GitHub Token",LCUC_L(@"验证 Token / 额度"),LCUC_L(@"源管理"),LCUC_L(@"GitHub 绑定"),LCUC_L(@"忽略列表"),LCUC_L(@"红点样式"),LCUC_L(@"更新通知"),LCUC_L(@"测试通知"),LCUC_L(@"诊断信息"),LCUC_L(@"立即检测"),LCUC_L(@"宠物形象"),LCUC_L(@"自定义形象地址"),LCUC_L(@"桌面宠物大小"),LCUC_L(@"靠边后透明度"),LCUC_L(@"靠边隐藏延迟"),LCUC_L(@"探头间隔"),LCUC_L(@"检查本体更新"),LCUC_L(@"内置大源聚合"),LCUC_L(@"退出安全模式"),@"",@"",@"",LCUC_L(@"语言"),LCUC_L(@"显示模式"),LCUC_L(@"恢复默认设置"),LCUCBackupTitle()];}
         c.textLabel.attributedText=nil;
         c.textLabel.text=item<(NSInteger)titles.count?titles[item]:@"";
         if(item==31&&c.textLabel.text.length){ // 隐藏开启后外层备份入口彩色渐变，与调试页一致
@@ -4185,7 +4389,13 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     }else if(ip.section==1){
         if(!gUpdates.count){c.textLabel.text=LCUC_L(@"暂无更新");c.textLabel.textColor=LCUCColorRowDetail();
             c.textLabel.textAlignment=NSTextAlignmentCenter;c.selectionStyle=UITableViewCellSelectionStyleNone;}
-        else if(ip.row<(NSInteger)SortedUpdates().count){LCUCUpdate *up=SortedUpdates()[ip.row];
+        else if(ip.row==0){ // 一键更新：顺序下载全部再依次安装（无更新时整区只有暂无更新）
+            c.textLabel.text=[NSString stringWithFormat:LCUC_L(@"一键更新（%lu 个）"),(unsigned long)gUpdates.count];
+            c.textLabel.textColor=self.view.tintColor;
+            c.textLabel.font=LCUCFontRowTitleMedium();
+            c.detailTextLabel.text=LCUC_L(@"顺序下载，依次安装");
+            c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;}
+        else if(ip.row-1<(NSInteger)SortedUpdates().count){LCUCUpdate *up=SortedUpdates()[ip.row-1];
             c.textLabel.text=up.appName;
             c.accessoryType=UITableViewCellAccessoryDisclosureIndicator;
             c.detailTextLabel.text=[NSString stringWithFormat:@"%@ → %@",up.localVersion,up.latestVersion];}
@@ -4535,7 +4745,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
 }
 - (void)showBackupOptions{
     __weak typeof(self) ws=self;
-    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"SideStore+LiveContainer 备份");
+    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUCBackupTitle();
     vc.rebuild=^{ return [ws backupSections]; };
     vc.sections=[self backupSections];
     [self.navigationController pushViewController:vc animated:YES];
@@ -4546,6 +4756,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"排除项");
     __block NSArray *entries=nil;
     __block NSMutableDictionary *sizes=[NSMutableDictionary dictionary];
+    __block NSMutableDictionary *appIcons=[NSMutableDictionary dictionary];
     vc.rebuild=^NSArray*{
         NSMutableArray *rows=[NSMutableArray arrayWithObjects:
           @{@"icon":@"trash",@"color":UIColor.systemOrangeColor,@"title":LCUC_L(@"缓存"),
@@ -4567,8 +4778,11 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
                                 :LCUC_L(@"计算中…");
             if(![e[@"dataConfirmed"] boolValue])
                 detail=[detail stringByAppendingString:LCUC_L(@" · 数据容器未确认，仅排除本体")];
-            [appRows addObject:@{@"icon":@"app",@"color":UIColor.systemIndigoColor,
-                @"title":e[@"name"],@"detail":detail,
+            NSMutableDictionary *row=[@{@"icon":@"app",@"color":UIColor.systemIndigoColor,
+                @"title":e[@"name"],@"detail":detail} mutableCopy];
+            if(appIcons[bid])row[@"image"]=appIcons[bid];
+            [appRows addObject:row];
+            [row addEntriesFromDictionary:@{
                 @"checkOn":@([excluded containsObject:bid]),
                 @"action":^{
                     NSMutableArray *cur=[LCUCExcludedBundleIds() mutableCopy];
@@ -4589,6 +4803,11 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         NSArray *found=LCUCBackupAppEntries();
         dispatch_async(dispatch_get_main_queue(),^{ entries=found; [vc refresh]; });
+        for(NSDictionary *e in found){ // 图标后台读+缓存，读到再刷新，不卡列表
+            UIImage *icon=LCUCAppIconImage(e[@"appPath"]);
+            if(icon)dispatch_async(dispatch_get_main_queue(),^{
+                appIcons[e[@"bundleId"]]=icon; [vc refresh]; });
+        }
         for(NSDictionary *e in found){
             unsigned long long f=0,b=0;
             for(NSString *path in e[@"paths"])
@@ -4946,7 +5165,7 @@ static void LCUCBackupSubmitBGTask(void){
         NSDateFormatter *df=[NSDateFormatter new]; df.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
         df.dateFormat=@"yyyyMMdd-HHmmss";
         // 同秒重复备份不能撞名合并：撞名会让旧 manifest 在拷贝中途冒充完整
-        NSString *base=[NSString stringWithFormat:@"SideStoreLiveContainerBackup-%@",[df stringFromDate:NSDate.date]];
+        NSString *base=[NSString stringWithFormat:@"%@%@",LCUCBackupPrefix(LCUCBackupHasSideStore()),[df stringFromDate:NSDate.date]];
         __block NSString *dest=resumeCp[@"dest"]?:[folder stringByAppendingPathComponent:[base stringByAppendingString:@".zip"]];
         if(!resumeCp)for(int n=2;[fm fileExistsAtPath:dest];n++)
             dest=[folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%d.zip",base,n]];
@@ -5858,8 +6077,12 @@ static BOOL LCUCIsZipBackup(NSString *path){
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
     [t deselectRowAtIndexPath:ip animated:YES];
     [self flushPendingReload]; // 点击先落 pending reload 防行错位
-    if(ip.section==1&&ip.row<(NSInteger)SortedUpdates().count){
-        LCUCUpdate *up=SortedUpdates()[ip.row];
+    if(ip.section==1&&ip.row==0&&gUpdates.count){
+        StartUpdateQueue(SortedUpdates());
+        return;
+    }
+    if(ip.section==1&&ip.row-1>=0&&ip.row-1<(NSInteger)SortedUpdates().count){
+        LCUCUpdate *up=SortedUpdates()[ip.row-1];
         [LCUCBadgeHandler.shared showMenuForBid:up.bundleId];
         return;
     }

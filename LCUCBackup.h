@@ -71,6 +71,13 @@ static BOOL LCUCBackupIsExcludedRel(NSString *canonRoot, NSString *rel, NSString
 static BOOL LCUCBackupIsBackupDirName(NSString *name) {
     return [name hasPrefix:@"LiveContainerBackup-"] || [name hasPrefix:@"SideStoreLiveContainerBackup-"];
 }
+// 自适应命名：有 SideStore 才二合一；单 LiveContainer 显示 LiveContainer 备份。
+static NSString *LCUCBackupPrefix(BOOL hasSideStore) {
+    return hasSideStore ? @"SideStoreLiveContainerBackup-" : @"LiveContainerBackup-";
+}
+static NSString *LCUCBackupTitleKey(BOOL hasSideStore) {
+    return hasSideStore ? @"SideStore+LiveContainer 备份" : @"LiveContainer 备份";
+}
 static BOOL LCUCBackupExcluded(NSString *src, NSString *dst, NSString *exclude) {
     if (!exclude.length) return NO;
     if ([LCUCBackupCanon(src) isEqual:LCUCBackupCanon(exclude)]) return YES;

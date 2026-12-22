@@ -66,6 +66,13 @@ int main(){@autoreleasepool{
  struct stat st; CHECK(lstat([newDocs stringByAppendingPathComponent:@"tmp"].fileSystemRepresentation,&st)==0&&S_ISLNK(st.st_mode),@"symlink kept");
  // 旧版 UUID 命名备份也能映射
  CHECK([LCUCBackupMapRoot(@"AppGroup-UUID-OLD-1111",curNames) isEqual:@"AppGroup-SideStore"],@"legacy uuid backup maps");
+ // 自适应命名：单 LC / 二合一
+ CHECK([LCUCBackupPrefix(NO) isEqual:@"LiveContainerBackup-"],@"single LC prefix");
+ CHECK([LCUCBackupPrefix(YES) isEqual:@"SideStoreLiveContainerBackup-"],@"dual prefix");
+ CHECK([LCUCBackupTitleKey(NO) isEqual:@"LiveContainer 备份"],@"single LC title");
+ CHECK([LCUCBackupTitleKey(YES) isEqual:@"SideStore+LiveContainer 备份"],@"dual title");
+ // 二合一包恢复到单 LC：SideStore 组对不上不猜
+ CHECK(LCUCBackupMapRoot(@"AppGroup-SideStore",@[@"Documents",@"Library",@"tmp",@"AppGroup-LiveContainer"])==nil,@"sidestore root not guessed into LC group");
 
  // --- 审计新增：备份选在 Documents 内（经符号链接别名路径）不递归自拷 ---
  NSString *alias=[base stringByAppendingPathComponent:@"aliasDocs"];

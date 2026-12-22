@@ -230,7 +230,7 @@ static long long LCUCWDNameTimestampKey(NSString *name) {
     }
     return 0;
 }
-// 只留 SideStoreLiveContainerBackup-*.zip（排除 -incomplete 与目录），
+// 只留 SideStoreLiveContainerBackup-*.zip / LiveContainerBackup-*.zip（排除 -incomplete 与目录），
 // 按文件名时间戳 > modified > 名称 新->旧。
 static NSArray *LCUCWebDAVBackupEntries(NSArray *entries) {
     NSMutableArray *out = [NSMutableArray array];
@@ -238,7 +238,7 @@ static NSArray *LCUCWebDAVBackupEntries(NSArray *entries) {
         if (![e isKindOfClass:NSDictionary.class]) continue;
         NSString *name = LCUCWDStr(e[@"name"]);
         if ([e[@"isDir"] boolValue]) continue;
-        if (![name hasPrefix:@"SideStoreLiveContainerBackup-"]) continue;
+        if (![name hasPrefix:@"SideStoreLiveContainerBackup-"] && ![name hasPrefix:@"LiveContainerBackup-"]) continue;
         if (![name.lowercaseString hasSuffix:@".zip"]) continue;
         if ([name.lowercaseString containsString:@"-incomplete"]) continue;
         [out addObject:e];

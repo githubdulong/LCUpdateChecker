@@ -126,6 +126,7 @@ int main() { @autoreleasepool {
     CHECK([sorted[2][@"name"] containsString:@"20261221"] &&
           [sorted[3][@"name"] containsString:@"20261220"], @"文件名时间戳优先于 modified");
     CHECK(LCUCWebDAVBackupEntries(nil).count == 0, @"nil 条目空数组");
+    CHECK(LCUCWebDAVBackupEntries(@[@{@"name": @"LiveContainerBackup-20261222-120000.zip", @"modified": @1, @"isDir": @NO}]).count == 1, @"单 LC 备份包也认");
     NSArray *tie = LCUCWebDAVBackupEntries(@[
         @{@"name": @"SideStoreLiveContainerBackup-20261222-120000-a.zip", @"modified": @100, @"isDir": @NO},
         @{@"name": @"SideStoreLiveContainerBackup-20261222-120000-b.zip", @"modified": @100, @"isDir": @NO}]);
