@@ -81,6 +81,16 @@ The tweak also checks its own updates: it looks at the latest GitHub Release of 
 - Diagnostics page: logs every check step, candidate filtering result, error, and rate-limit reason.
 - **Self-update**: checks the latest GitHub Release of this repository against the current version; flashes red when an update is available, and the “Check Tweak Update” row in Settings shows release notes and auto-replaces the new `dylib`.
 
+### SideStore+LiveContainer Backup (disabled by default)
+
+- **Full backup / restore / verify**: back up all LiveContainer and SideStore data — installed apps and their data, tweaks, settings, caches, keychain items, and the SideStore account — into a single ZIP archive. Restore streams straight from the archive; verify reads the archive directory and checksums without extracting. Data can be restored even after deleting and reinstalling LiveContainer.
+- **Choose the backup location**: save to Files, iCloud, or external storage. If a backup already exists you can overwrite it, keep both, or cancel — same as the iOS Files app. Verification always targets only the newest backup archive in the chosen location.
+- **Exclusions**: optionally exclude caches, tmp, or specific apps; by default everything is backed up. Keychain items, the SideStore account, and settings are never excluded, and excluded content is never deleted during restore.
+- **WebDAV**: configure a WebDAV server to stream uploads, list and restore remote archives, and verify only the newest remote archive. The password is stored in the keychain, never in plain text. SMB works by connecting the server in the iOS Files app and picking it as the backup location.
+- **Background continuation**: backups keep running in the background and resume automatically after the process is suspended or killed, with a notification on completion or failure — no need to stay on the page.
+- **One bad file never voids the whole backup**: a file that still cannot be read after multiple retry methods is skipped and the backup continues; the skip list is recorded in the archive and shown on completion, and such backups can still be verified and restored.
+- This feature is **disabled by default**.
+
 ## Dependencies and Credits
 
 <p align="center">
