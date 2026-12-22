@@ -4,7 +4,7 @@
 
 <div align="center">
   <h1><b>LCUpdateChecker</b></h1>
-  <p><i>Update checker for apps installed in LiveContainer · In-app downloading · Desktop pet reminder · Chinese / English UI</i></p>
+  <p><i>Update checker for apps installed in LiveContainer · In-app downloading · Desktop pet reminder · SideStore+LiveContainer Backup · Chinese / English UI</i></p>
 </div>
 
 <div align="center">
@@ -19,7 +19,7 @@
 
 ## Introduction
 
-LCUpdateChecker is an update-checking tweak (unsigned `dylib`) that runs inside **LiveContainer**. It reads the apps installed in LiveContainer and compares their versions against AltSources, GitHub Releases, or local IPA / local source JSON files. When updates are available, it shows icon badges, system notifications, and a desktop pet, and can download an IPA inside the tweak and hand it to LiveContainer for installation. The full UI supports both Chinese and English — switch instantly with the 中 / EN capsule at the top-right of Settings.
+LCUpdateChecker is an update-checking tweak (unsigned `dylib`) that runs inside **LiveContainer**. It reads the apps installed in LiveContainer and compares their versions against AltSources, GitHub Releases, or local IPA / local source JSON files. When updates are available, it shows icon badges, system notifications, and a desktop pet, and can download an IPA inside the tweak and hand it to LiveContainer for installation. It also includes SideStore+LiveContainer backup (disabled by default). The full UI supports both Chinese and English — switch instantly with the 中 / EN capsule at the top-right of Settings.
 
 The tweak also checks its own updates: it looks at the latest GitHub Release of `githubdulong/LCUpdateChecker` and flashes the desktop pet in red when a new version is available; in Settings, use “Check Tweak Update” → “Download & Auto-Replace”, then sign and restart LiveContainer to finish upgrading.
 

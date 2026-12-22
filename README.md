@@ -4,7 +4,7 @@
 
 <div align="center">
   <h1><b>LCUpdateChecker</b></h1>
-  <p><i>LiveContainer 已安装 App 更新检测插件 · 插件内下载安装 · 桌面宠物提醒 · 支持中文 / 英文</i></p>
+  <p><i>LiveContainer 已安装 App 更新检测插件 · 插件内下载安装 · 桌面宠物提醒 · SideStore+LiveContainer 备份 · 支持中文 / 英文</i></p>
 </div>
 
 <div align="center">
@@ -18,7 +18,7 @@
 <p align="center"><b>简体中文</b> · <a href="./README.en.md">English</a></p>
 
 > **English Introduction**  
-> LCUpdateChecker is a tweak for LiveContainer that detects updates for installed apps from AltSources, GitHub Releases, or local IPA/source files. It adds iOS-style icon badges, downloads IPAs inside the tweak and hands them to LiveContainer for installation, provides a draggable animated desktop pet with multi-finger triggers, supports a full Chinese / English UI, and can update itself from this repository's latest GitHub Release.
+> LCUpdateChecker is a tweak for LiveContainer that detects updates for installed apps from AltSources, GitHub Releases, or local IPA/source files. It adds iOS-style icon badges, downloads IPAs inside the tweak and hands them to LiveContainer for installation, provides a draggable animated desktop pet with multi-finger triggers, supports a full Chinese / English UI, includes SideStore+LiveContainer backup (disabled by default), and can update itself from this repository's latest GitHub Release.
 
 ## 项目简介
 
