@@ -39,5 +39,7 @@ xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I. tests/test_webdav.
 "$test_dir/test_webdav"
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I. tests/test_hidden_session.m -o "$test_dir/test_hidden_session"
 "$test_dir/test_hidden_session"
+xcrun --sdk macosx clang -fobjc-arc -framework Foundation -framework Security -I. tests/test_sideload_backup.m -o "$test_dir/test_sideload_backup"
+"$test_dir/test_sideload_backup"
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation -I. tests/test_update_queue.m -o "$test_dir/test_update_queue"
 "$test_dir/test_update_queue"

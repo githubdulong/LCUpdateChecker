@@ -254,6 +254,43 @@ static NSArray *LCUCWebDAVBackupEntries(NSArray *entries) {
     return out;
 }
 
+// 只留账户备份 SideStoreInfoBackup-*.json（排除 pre-restore 与目录），排序同本体包。
+static NSArray *LCUCWebDAVSideloadEntries(NSArray *entries) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *e in entries ?: @[]) {
+        if (![e isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = LCUCWDStr(e[@"name"]);
+        if ([e[@"isDir"] boolValue]) continue;
+        if (![name hasPrefix:@"SideStoreInfoBackup-"]) continue;
+        if (![name.lowercaseString hasSuffix:@".json"]) continue;
+        [out addObject:e];
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        long long ta = LCUCWDNameTimestampKey(LCUCWDStr(a[@"name"]));
+        long long tb = LCUCWDNameTimestampKey(LCUCWDStr(b[@"name"]));
+        if (ta != tb) return ta > tb ? NSOrderedAscending : NSOrderedDescending;
+        long long ma = [a[@"modified"] longLongValue], mb = [b[@"modified"] longLongValue];
+        if (ma != mb) return ma > mb ? NSOrderedAscending : NSOrderedDescending;
+        return [LCUCWDStr(b[@"name"]) compare:LCUCWDStr(a[@"name"])];
+    }];
+    return out;
+}
+
+// 校验不分模式：本体包与账户包合并按同一口径新->旧，取最新一份自动识别。
+static NSArray *LCUCWebDAVAllBackupEntries(NSArray *entries) {
+    NSMutableArray *out = [NSMutableArray arrayWithArray:LCUCWebDAVBackupEntries(entries)];
+    [out addObjectsFromArray:LCUCWebDAVSideloadEntries(entries)];
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        long long ta = LCUCWDNameTimestampKey(LCUCWDStr(a[@"name"]));
+        long long tb = LCUCWDNameTimestampKey(LCUCWDStr(b[@"name"]));
+        if (ta != tb) return ta > tb ? NSOrderedAscending : NSOrderedDescending;
+        long long ma = [a[@"modified"] longLongValue], mb = [b[@"modified"] longLongValue];
+        if (ma != mb) return ma > mb ? NSOrderedAscending : NSOrderedDescending;
+        return [LCUCWDStr(b[@"name"]) compare:LCUCWDStr(a[@"name"])];
+    }];
+    return out;
+}
+
 // ---- 错误文案（中文、可直接显示、含状态码、绝不含密码）----
 static NSString *LCUCWDHTTPError(NSInteger status, NSString *action) {
     NSString *reason;
@@ -302,6 +339,7 @@ typedef void (^LCUCWDPerformDone)(NSData *data, NSInteger status, NSDictionary *
 - (instancetype)initWithConfig:(NSDictionary *)cfg;
 // entries 为已过滤排序的备份包（LCUCWebDAVBackupEntries 口径）；error 为中文原因。
 - (void)listBackups:(void (^)(NSArray *entries, NSString *error))done;
+- (void)listEntries:(void (^)(NSArray *entries, NSString *error))done; // 原始条目，账户备份过滤用
 - (void)testConnection:(void (^)(BOOL ok, NSString *error))done;
 - (void)uploadFile:(NSString *)path filename:(NSString *)name
           progress:(void (^)(unsigned long long sent, unsigned long long total))progress
@@ -608,7 +646,7 @@ typedef void (^LCUCWDPerformDone)(NSData *data, NSInteger status, NSDictionary *
 }
 
 // ---- 公开操作 ----
-- (void)listBackups:(void (^)(NSArray *entries, NSString *error))done {
+- (void)listEntries:(void (^)(NSArray *entries, NSString *error))done {
     if (!done) return;
     [self beginOp];
     if (!LCUCWebDAVURL(_cfg, nil)) {
@@ -617,7 +655,7 @@ typedef void (^LCUCWDPerformDone)(NSData *data, NSInteger status, NSDictionary *
     }
     [self propfindFolder:^(NSArray *entries, NSInteger status, NSString *error) {
         if (entries) {
-            NSArray *backups = LCUCWebDAVBackupEntries(entries);
+            NSArray *backups = entries;
             [self complete:^{ done(backups, nil); }];
             return;
         }
@@ -637,7 +675,7 @@ typedef void (^LCUCWDPerformDone)(NSData *data, NSInteger status, NSDictionary *
             if (!ok) { [self complete:^{ done(nil, mkError); }]; return; }
             [self propfindFolder:^(NSArray *entries2, NSInteger status2, NSString *error2) {
                 if (entries2) {
-                    NSArray *backups = LCUCWebDAVBackupEntries(entries2);
+                    NSArray *backups = entries2;
                     [self complete:^{ done(backups, nil); }];
                 } else {
                     NSString *e = error2 ?: LCUCWDHTTPError(status2, @"列出远程备份");
@@ -645,6 +683,11 @@ typedef void (^LCUCWDPerformDone)(NSData *data, NSInteger status, NSDictionary *
                 }
             }];
         }];
+    }];
+}
+- (void)listBackups:(void (^)(NSArray *entries, NSString *error))done {
+    [self listEntries:^(NSArray *entries, NSString *error) {
+        done(entries ? LCUCWebDAVBackupEntries(entries) : nil, error);
     }];
 }
 - (void)testConnection:(void (^)(BOOL ok, NSString *error))done {

@@ -83,7 +83,7 @@ static inline UIView *LCUCSectionHeaderWithTopPadding(NSString *title, NSString 
     ti.numberOfLines=1; ti.lineBreakMode=NSLineBreakByTruncatingTail;
     UILabel *de=[UILabel new]; de.translatesAutoresizingMaskIntoConstraints=NO;
     de.font=LCUCFontHeaderDesc(); de.textColor=[UIColor.secondaryLabelColor colorWithAlphaComponent:0.75];
-    de.numberOfLines=1; de.lineBreakMode=NSLineBreakByTruncatingTail; de.text=desc;
+    de.numberOfLines=0; de.lineBreakMode=NSLineBreakByWordWrapping; de.text=desc; // 注释换行完整显示，不截断
     [v addSubview:ti]; [v addSubview:de];
     [NSLayoutConstraint activateConstraints:@[
         [ti.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:20],
@@ -93,7 +93,6 @@ static inline UIView *LCUCSectionHeaderWithTopPadding(NSString *title, NSString 
         [de.leadingAnchor constraintEqualToAnchor:ti.leadingAnchor],
         [de.trailingAnchor constraintEqualToAnchor:ti.trailingAnchor],
         [de.topAnchor constraintEqualToAnchor:ti.bottomAnchor constant:5],
-        [de.heightAnchor constraintEqualToConstant:15],
         [de.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-7]]];
     return v;
 }
@@ -101,6 +100,16 @@ static inline UIView *LCUCSectionHeader(NSString *title, NSString *desc, BOOL fi
     return LCUCSectionHeaderWithTopPadding(title,desc,first?6:15);
 }
 static inline CGFloat LCUCSectionHeaderHeight(BOOL first){ return first?49:58; }
+// 注释多行时页眉增高：按可用宽度测 desc 行数，每多一行 +15
+static inline CGFloat LCUCSectionHeaderHeightForDesc(NSString *desc, BOOL first, CGFloat width){
+    CGFloat base=LCUCSectionHeaderHeight(first);
+    if(!desc.length||width<=80)return base;
+    CGRect r=[desc boundingRectWithSize:CGSizeMake(width-40,CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin
+        attributes:@{NSFontAttributeName:LCUCFontHeaderDesc()} context:nil];
+    NSInteger lines=MAX(1,(NSInteger)ceil(r.size.height/15.0));
+    return base+(lines-1)*15;
+}
 
 // 状态徽标：下载蓝 / 已下载灰 / ✓ 使用中绿，三来源共用
 typedef NS_ENUM(NSInteger, LCUCBadgeState){ LCUCBadgeDownload=0, LCUCBadgeDownloaded=1, LCUCBadgeUsing=2 };

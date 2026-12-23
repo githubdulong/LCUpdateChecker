@@ -34,6 +34,17 @@ static NSString *LCUCTeamPrefix(void){
 static NSArray *LCUCKeychainGroups(NSString *team){
     NSMutableArray *g=[NSMutableArray arrayWithObject:NSNull.null]; // 默认组（LC/SideStore 本体）
     if(team){
+        // SideStore 本体组不在默认查询范围内时整组漏导（真机侧载备份 0 项）：
+        // 显式枚举 SideStore/AltStore/LC 本体组，无 entitlement 的组查询会
+        // 返回 missingEntitlement 被跳过，不计失败。
+        for(NSString *suffix in @[@"com.SideStore.SideStore",@"com.rileytestut.AltStore",
+                @"com.kdt.livecontainer",@"group.com.SideStore.SideStore",
+                @"group.com.kdt.livecontainer"])
+            [g addObject:[NSString stringWithFormat:@"%@.%@",team,suffix]];
+        // 二合一重签后 bundle/app group 常带 team 后缀，访问组同形态一并枚举
+        for(NSString *suffix in @[@"com.SideStore.SideStore",@"group.com.SideStore.SideStore",
+                @"com.kdt.livecontainer",@"group.com.kdt.livecontainer"])
+            [g addObject:[NSString stringWithFormat:@"%@.%@.%@",team,suffix,team]];
         [g addObject:[NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared",team]];
         for(int i=1;i<=127;i++)
             [g addObject:[NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared.%d",team,i]];
@@ -56,15 +67,16 @@ static NSDictionary *LCUCKeychainExport(void){
     NSArray *classes=@[(id)kSecClassGenericPassword,(id)kSecClassInternetPassword,
                        (id)kSecClassCertificate,(id)kSecClassKey];
     BOOL countedMissingEntitlement=NO;
+    NSUInteger diagMissing=0,diagNotFound=0,diagOK=0,diagGeneric=0; NSMutableDictionary *failStatus=[NSMutableDictionary dictionary];
     for(id group in LCUCKeychainGroups(team)){
         for(id cls in classes){
             BOOL isKey=[cls isEqual:(id)kSecClassKey];
             NSMutableDictionary *q=[NSMutableDictionary dictionaryWithDictionary:@{
                 (id)kSecClass:cls,(id)kSecMatchLimit:(id)kSecMatchLimitAll,
                 (id)kSecReturnAttributes:@YES}];
-            // 密钥类先只查属性：整组带 returnData 时只要有一把 SEP 密钥不可
-            // 导出，整组查询就可能失败，把同组可导出的也拖没。逐项再取数据。
-            if(!isKey) q[(id)kSecReturnData]=@YES;
+            // 所有类先只查属性再逐项取数据：整组带 returnData 时只要有一项
+            // 不可导出（SEP/访问控制），整组查询就失败把同组全拖没——真机
+            // 四类全失败、侧载备份 0 项即此因。
             if([cls isEqual:(id)kSecClassGenericPassword]||[cls isEqual:(id)kSecClassInternetPassword])
                 q[(id)kSecAttrSynchronizable]=(id)kSecAttrSynchronizableAny;
             if(group!=NSNull.null)q[(id)kSecAttrAccessGroup]=group;
@@ -73,6 +85,9 @@ static NSDictionary *LCUCKeychainExport(void){
             if(st==errSecMissingEntitlement&&group==NSNull.null&&!countedMissingEntitlement){
                 countedMissingEntitlement=YES; failed++; // 默认组无权限=整组漏导，必须计失败
             }
+            if(st==errSecMissingEntitlement)diagMissing++;
+            if(st==errSecItemNotFound)diagNotFound++;
+            if(st==errSecSuccess)diagOK++;
             if(st==errSecItemNotFound||st==errSecMissingEntitlement){ if(r)CFRelease(r); continue; }
             if(st!=errSecSuccess||!r){ failed++; if(r)CFRelease(r); continue; }
             for(NSDictionary *it in (__bridge NSArray*)r){
@@ -126,19 +141,48 @@ static NSDictionary *LCUCKeychainExport(void){
                     OSStatus dst=SecItemCopyMatching((__bridge CFDictionaryRef)dq,&dr);
                     if(dst==errSecSuccess&&[(__bridge id)dr isKindOfClass:NSData.class])
                         data=(__bridge NSData*)dr;
-                    else { failed++; if(dr)CFRelease(dr); continue; } // SEP/不可导出，如实计数
-                    o[@"data"]=[data base64EncodedStringWithOptions:0];
-                    CFRelease(dr);
+                    else { // 试外部表示兜底（部分密钥 returnData 失败但可导出）
+                        NSMutableDictionary *rq=[dq mutableCopy]; rq[(id)kSecReturnRef]=@YES; [rq removeObjectForKey:(id)kSecReturnData];
+                        CFTypeRef kr=NULL; OSStatus kst=SecItemCopyMatching((__bridge CFDictionaryRef)rq,&kr);
+                        NSData *ext=nil;
+                        if(kst==errSecSuccess&&kr){ CFErrorRef ce=NULL;
+                            ext=(__bridge_transfer NSData*)SecKeyCopyExternalRepresentation((SecKeyRef)kr,&ce);
+                            if(ce)CFRelease(ce); CFRelease(kr); }
+                        if(ext.length){ o[@"data"]=[ext base64EncodedStringWithOptions:0]; }
+                        else { failed++; NSString *fk=[NSString stringWithFormat:@"key:%d",(int)dst];
+                            failStatus[fk]=@([failStatus[fk] unsignedIntegerValue]+1);
+                            if(dr)CFRelease(dr); continue; } }
+                    if(!o[@"data"])o[@"data"]=[data base64EncodedStringWithOptions:0];
+                    if(dr)CFRelease(dr);
                 }else{
-                    if(![data isKindOfClass:NSData.class]){ failed++; continue; }
-                    o[@"data"]=[data base64EncodedStringWithOptions:0];
+                    NSMutableDictionary *dq=[NSMutableDictionary dictionary];
+                    dq[(id)kSecClass]=cls; dq[(id)kSecReturnData]=@YES;
+                    dq[(id)kSecMatchLimit]=(id)kSecMatchLimitOne;
+                    for(NSString *k in LCUCKeychainIdentityKeys())
+                        if(o[k])dq[k]=o[k];
+                    dq[(id)kSecAttrSynchronizable]=[o[@"sync"] boolValue]?@YES:@NO;
+                    if([cls isEqual:(id)kSecClassCertificate]&&o[@"serial"])
+                        dq[(id)kSecAttrSerialNumber]=[[NSData alloc]
+                            initWithBase64EncodedString:o[@"serial"] options:0];
+                    CFTypeRef dr=NULL;
+                    OSStatus dst=SecItemCopyMatching((__bridge CFDictionaryRef)dq,&dr);
+                    if(dst==errSecSuccess&&[(__bridge id)dr isKindOfClass:NSData.class]){
+                        o[@"data"]=[(__bridge NSData*)dr base64EncodedStringWithOptions:0];
+                        CFRelease(dr);
+                    }else{ failed++; NSString *fk=[NSString stringWithFormat:@"%@:%d",cls,(int)dst];
+                        failStatus[fk]=@([failStatus[fk] unsignedIntegerValue]+1);
+                        if(dr)CFRelease(dr); continue; }
                 }
                 [items addObject:o];
+                if([cls isEqual:(id)kSecClassGenericPassword])diagGeneric++;
             }
             CFRelease(r);
         }
     }
-    return @{@"format":@"lcuc-keychain-1",@"team":team?:@"",@"items":items,@"failed":@(failed)};
+    return @{@"format":@"lcuc-keychain-1",@"team":team?:@"",@"items":items,@"failed":@(failed),
+             @"diag":@{@"exported":@(items.count),@"generic":@(diagGeneric),
+                       @"queriesOK":@(diagOK),@"missingEntitlement":@(diagMissing),
+                       @"notFound":@(diagNotFound),@"teamFound":@(team!=nil),@"failStatus":failStatus}};
 }
 static NSString *LCUCRemapGroup(NSString *agrp,NSString *team){
     if(!agrp.length||!team.length)return agrp;

@@ -30,18 +30,19 @@
 #import "LCUCBackup.h"
 #import "LCUCWebDAV.h"
 #import "LCUCKeychainBackup.h"
+#import "LCUCSideloadBackup.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.24"
+#define LCUC_VERSION @"0.9.25"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
 // ===== 全量日志（默认开、无开关）：每行同步 append 写盘，杀后台/崩溃不丢；
-// DiagReset 只清诊断日志 LCUC.log，永不清全量。8MB 轮转保留 full.log+full.1.log 两份，
+// DiagReset 只清诊断日志 LCUC.log，永不清全量。1MB 轮转保留 full.log+full.1.log 两份，
 // 最新一次完整记录必在其中。导出入口只在连点版本号 5 次的调试窗，不公开说明。=====
 static NSString *LCUCFullLogDir(void){
     NSString *docs=LCUCDocuments();
@@ -3681,7 +3682,8 @@ static NSAttributedString *LCUCGradientText(NSString *text){
 - (instancetype)init{ return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad{ [super viewDidLoad]; LCUCStyleTable(self.tableView);
     self.tableView.rowHeight=LCUCRowHeightPlain;
-    self.navigationItem.largeTitleDisplayMode=UINavigationItemLargeTitleDisplayModeNever; }
+    self.navigationItem.largeTitleDisplayMode=UINavigationItemLargeTitleDisplayModeNever;
+}
 - (void)refresh{ if(self.rebuild)self.sections=self.rebuild(); [self.tableView reloadData]; }
 - (void)viewWillAppear:(BOOL)a{ [super viewWillAppear:a]; if(self.rebuild)[self refresh]; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView*)t{ return self.sections.count; }
@@ -3690,7 +3692,8 @@ static NSAttributedString *LCUCGradientText(NSString *text){
 - (UIView*)tableView:(UITableView*)t viewForHeaderInSection:(NSInteger)s{
     return LCUCSectionHeader(self.sections[s][@"title"],self.sections[s][@"desc"]?:@"",s==0); }
 - (CGFloat)tableView:(UITableView*)t heightForHeaderInSection:(NSInteger)s{
-    return LCUCSectionHeaderHeight(s==0); }
+    return LCUCSectionHeaderHeightForDesc(self.sections[s][@"desc"]?:@"",s==0,
+        t.bounds.size.width>0?t.bounds.size.width:390); }
 - (CGFloat)tableView:(UITableView*)t heightForFooterInSection:(NSInteger)s{ return 2; }
 - (UIView*)tableView:(UITableView*)t viewForFooterInSection:(NSInteger)s{ return [UIView new]; }
 - (CGFloat)tableView:(UITableView*)t heightForRowAtIndexPath:(NSIndexPath*)ip{
@@ -3748,11 +3751,14 @@ static NSAttributedString *LCUCGradientText(NSString *text){
     c.imageView.layer.cornerRadius=7; c.imageView.layer.masksToBounds=YES;
     c.accessoryType=[r[@"chevron"] boolValue]?UITableViewCellAccessoryDisclosureIndicator:UITableViewCellAccessoryNone;
     c.selectionStyle=r[@"action"]?UITableViewCellSelectionStyleDefault:UITableViewCellSelectionStyleNone;
+    c.contentView.alpha=[r[@"dim"] boolValue]?0.35:1; // 保留项开启时排除项失效置灰
+    if([r[@"dim"] boolValue])c.selectionStyle=UITableViewCellSelectionStyleNone;
     // 开关/勾选/输入行（排除项与 WebDAV 配置共用，cell 复用先清旧控件）
     for(UIView *v in [c.contentView.subviews copy])if(v.tag==78)[v removeFromSuperview];
     c.accessoryView=nil;
     if(r[@"switchOn"]){
         UISwitch *sw=[UISwitch new]; sw.on=[r[@"switchOn"] boolValue];
+        sw.enabled=![r[@"dim"] boolValue];
         objc_setAssociatedObject(sw,"lcucSwAct",r[@"switchAction"],OBJC_ASSOCIATION_COPY_NONATOMIC);
         [sw addTarget:self action:@selector(listSwitchChanged:) forControlEvents:UIControlEventValueChanged];
         c.accessoryView=sw; c.selectionStyle=UITableViewCellSelectionStyleNone;
@@ -3784,6 +3790,7 @@ static NSAttributedString *LCUCGradientText(NSString *text){
 - (void)listSwitchChanged:(UISwitch*)sw{
     [[UIImpactFeedbackGenerator.alloc initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
     void (^act)(BOOL)=objc_getAssociatedObject(sw,"lcucSwAct"); if(act)act(sw.on);
+    if(self.rebuild)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[self refresh];});
 }
 - (void)listFieldChanged:(UITextField*)tf{
     void (^act)(NSString*)=objc_getAssociatedObject(tf,"lcucFieldAct"); if(act)act(tf.text?:@"");
@@ -3808,6 +3815,7 @@ static NSAttributedString *LCUCGradientText(NSString *text){
 - (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)ip{
     [t deselectRowAtIndexPath:ip animated:YES];
     NSDictionary *r=self.sections[ip.section][@"rows"][ip.row];
+    if([r[@"dim"] boolValue])return;
     void (^act)(void)=r[@"action"];
     if(!act)return;
     act();
@@ -3816,7 +3824,7 @@ static NSAttributedString *LCUCGradientText(NSString *text){
 }
 @end
 
-// 隐藏功能开关：连点版本号5次调试窗开启后，诊断与关于出现本地备份。不公开说明。
+// 隐藏功能开关：连点版本号5次调试窗开启后持久化保持（手动关闭才关），诊断与关于出现本地备份。不公开说明。
 static NSArray *LCUCBackupRoots(void){ // @[名称, 路径]
     NSMutableArray *roots=[NSMutableArray array];
     NSString *docs=LCUCDocuments();
@@ -3866,13 +3874,18 @@ static BOOL LCUCBackupHasSideStore(void){
 }
 static NSString *LCUCBackupTitle(void){return LCUC_L(LCUCBackupTitleKey(LCUCBackupHasSideStore()));}
 
-// ---- 备份排除项：缓存/tmp 开关 + 按 App 勾选（默认全关=全量备份）----
+// ---- 备份排除项：缓存/tmp/SideStore 三开关（默认全开=不全量）+ 按 App 勾选 ----
 // App 映射：本体 Documents/Applications 或 AppGroup LiveContainer[/Shared]/Applications；
 // 数据容器 Documents/Data/Application/<UUID> 或 AppGroup 对应 Data 目录，
 // 靠 LCContainerInfo.plist 的 appIdentifier 与 LCAppInfo 的 LCDataUUID/containers 对应。
 // 映射不确定只排除本体，UI 标注，不误排别的 App 数据。钥匙串/设置/账户不在选项内。
-static BOOL LCUCExcludeCacheOn(void){return [UD() boolForKey:@"LCUC.backupExcludeCache"];}
-static BOOL LCUCExcludeTmpOn(void){return [UD() boolForKey:@"LCUC.backupExcludeTmp"];}
+// 三开关未设置过默认开；用户显式关过（存了 @NO）才关。
+static BOOL LCUCExcludeDefaultOn(NSString *key){
+    id v=[UD() objectForKey:key]; return v?[v boolValue]:YES;
+}
+static BOOL LCUCExcludeCacheOn(void){return LCUCExcludeDefaultOn(@"LCUC.backupExcludeCache");}
+static BOOL LCUCExcludeTmpOn(void){return LCUCExcludeDefaultOn(@"LCUC.backupExcludeTmp");}
+static BOOL LCUCExcludeSideStoreOn(void){return LCUCExcludeDefaultOn(@"LCUC.backupExcludeSideStore");}
 static NSArray *LCUCExcludedBundleIds(void){
     id v=[UD() objectForKey:@"LCUC.backupExcludeApps"];
     return [v isKindOfClass:NSArray.class]?v:@[];
@@ -3969,7 +3982,7 @@ static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,da
 // 当前排除设置解析成核心口径（备份/预扫描共用）；无排除返回 nil
 static NSDictionary *LCUCBackupCurrentExclusions(void){
     NSArray *bids=LCUCExcludedBundleIds();
-    if(!LCUCExcludeCacheOn()&&!LCUCExcludeTmpOn()&&!bids.count)return nil;
+    // 恒返回非空：核心凭 excl 非空排除插件本体旧签名 dylib 不入包
     NSMutableArray *prefixes=[NSMutableArray array],*apps=[NSMutableArray array];
     if(bids.count)for(NSDictionary *e in LCUCBackupAppEntries())
         if([bids containsObject:e[@"bundleId"]]){
@@ -3978,6 +3991,7 @@ static NSDictionary *LCUCBackupCurrentExclusions(void){
                 @"dataConfirmed":e[@"dataConfirmed"]}];
         }
     return @{@"cache":@(LCUCExcludeCacheOn()),@"tmp":@(LCUCExcludeTmpOn()),
+             @"sidestore":@(LCUCExcludeSideStoreOn()),
              @"prefixes":prefixes,@"apps":apps};
 }
 static NSString *LCUCExclusionSummary(NSDictionary *manifest){
@@ -3987,12 +4001,112 @@ static NSString *LCUCExclusionSummary(NSDictionary *manifest){
     NSMutableArray *parts=[NSMutableArray array];
     if([ex[@"cache"] boolValue])[parts addObject:LCUC_L(@"缓存")];
     if([ex[@"tmp"] boolValue])[parts addObject:LCUC_L(@"临时文件")];
+    if([ex[@"sidestore"] boolValue])[parts addObject:@"SideStore"];
     for(NSDictionary *a in [ex[@"apps"] isKindOfClass:NSArray.class]?ex[@"apps"]:@[])
         [parts addObject:a[@"name"]?:a[@"bundleId"]?:@"App"];
     if(!parts.count)return nil;
     return [NSString stringWithFormat:LCUC_L(@"\n该备份排除了：%@（恢复时这些内容保留现状，不会被删）。"),
         [parts componentsJoinedByString:@"、"]];
 }
+// ---- 侧载信息单独备份：SideStore 账户/签名证书/Anisette 配置单文件 ----
+// 保留项反选：勾选=备份写入且恢复导入，取消勾选=不写不导、保留现状。默认全选。
+// 保留项模式（自定义页开关，默认关）：开启后所有排除项失效，仅备份保留项三项。
+// 单 LC 无 SideStore 时无保留项，恒关。
+static BOOL LCUCBackupHasSideStore(void);
+static BOOL LCUCKeepModeOn(void){
+    return LCUCBackupHasSideStore()&&[UD() boolForKey:@"LCUC.backupKeepOnly"];
+}
+static BOOL LCUCSideloadKeep(NSString *cat){
+    id v=[UD() objectForKey:[@"LCUC.sideloadKeep." stringByAppendingString:cat]];
+    return v?[v boolValue]:YES;
+}
+static void LCUCSideloadSetKeep(NSString *cat,BOOL on){
+    [UD() setBool:on forKey:[@"LCUC.sideloadKeep." stringByAppendingString:cat]];
+    [UD() synchronize];
+}
+static NSDictionary *LCUCSideloadKeepDict(void){
+    return @{LCUCSideloadCatAccount:@(LCUCSideloadKeep(LCUCSideloadCatAccount)),
+             LCUCSideloadCatCert:@(LCUCSideloadKeep(LCUCSideloadCatCert)),
+             LCUCSideloadCatAnisette:@(LCUCSideloadKeep(LCUCSideloadCatAnisette))};
+}
+// Anisette 配置收集：备份根偏好 plist + defaults/suite 扫描 anisette 键。
+// 找不到专用配置时就只有这些相关键（如实计数，UI 说明注明口径）。
+static NSArray *LCUCSideloadCollectAllPrefs(void){
+    NSMutableArray *out=[LCUCSideloadCollectPrefs(LCUCBackupRoots()) mutableCopy];
+    NSMutableSet *seen=[NSMutableSet set];
+    for(NSDictionary *e in out)
+        [seen addObject:[NSString stringWithFormat:@"%@|%@",e[@"key"],e[@"value"]]];
+    NSMutableArray *defsList=[NSMutableArray arrayWithObjects:UD(),
+        NSUserDefaults.standardUserDefaults,nil];
+    NSMutableArray *sources=[NSMutableArray arrayWithObjects:@"defaults",@"defaults",nil];
+    for(NSString *suite in @[@"group.com.SideStore.SideStore",@"com.SideStore.SideStore"]){
+        NSUserDefaults *d=[[NSUserDefaults alloc] initWithSuiteName:suite];
+        if(d){ [defsList addObject:d];
+               [sources addObject:[@"suite:" stringByAppendingString:suite]]; }
+    }
+    for(NSUInteger i=0;i<defsList.count;i++){
+        NSDictionary *vals=[defsList[i] dictionaryRepresentation];
+        for(NSString *key in vals){
+            if(!LCUCSideloadIsAnisettePrefKey(key,nil))continue;
+            id safe=LCUCSideloadJSONSafeValue(vals[key]); if(!safe)continue;
+            NSString *dedupe=[NSString stringWithFormat:@"%@|%@",key,safe];
+            if([seen containsObject:dedupe])continue;
+            [seen addObject:dedupe];
+            [out addObject:@{@"source":sources[i],@"key":key,@"value":safe}];
+        }
+    }
+    return out;
+}
+// 导出当前侧载信息写单文件到 folder。返回 @{path,counts,prefs,failed}；
+// 无可备份内容返回 @{empty:@YES} 不生成文件；写失败返回 nil。
+static NSDictionary *LCUCSideloadWriteToFolder(NSString *folder,NSString *prefix,
+                                               NSDictionary *keep){
+    NSDictionary *dump=LCUCKeychainExport();
+    NSArray *items=LCUCSideloadFilterItems(dump[@"items"],keep);
+    NSArray *prefs=[keep[LCUCSideloadCatAnisette] boolValue]
+        ?LCUCSideloadCollectAllPrefs():@[];
+    NSDictionary *counts=LCUCSideloadCounts(items);
+    // 勾了哪类哪类就必须抓到：账户/证书任一为 0=抓取不全，绝不生成残包冒充成功
+    if((!items.count&&!prefs.count)
+       ||([keep[LCUCSideloadCatAccount] boolValue]&&![counts[LCUCSideloadCatAccount] unsignedIntegerValue])
+       ||([keep[LCUCSideloadCatCert] boolValue]&&![counts[LCUCSideloadCatCert] unsignedIntegerValue]))
+        return @{@"empty":@YES,@"counts":counts,
+        @"failed":dump[@"failed"]?:@0,@"diag":dump[@"diag"]?:@{}};
+    NSDictionary *payload=@{
+        @"format":@"lcuc-sideload-1",
+        @"created":@(NSDate.date.timeIntervalSince1970),
+        @"version":LCUC_VERSION,
+        @"warning":@"Contains Apple ID password and certificate private keys. "
+                    "Keep safe, never share. / 含 Apple ID 密码与证书私钥，务必保管好，不要外传。",
+        @"keep":keep,
+        @"counts":@{LCUCSideloadCatAccount:counts[LCUCSideloadCatAccount],
+                    LCUCSideloadCatCert:counts[LCUCSideloadCatCert],
+                    LCUCSideloadCatAnisette:counts[LCUCSideloadCatAnisette],
+                    @"prefs":@(prefs.count)},
+        @"keychain":@{@"format":dump[@"format"]?:@"lcuc-keychain-1",
+                      @"team":dump[@"team"]?:@"",@"items":items,
+                      @"failed":dump[@"failed"]?:@0},
+        @"anisettePrefs":prefs};
+    NSData *data=[NSJSONSerialization dataWithJSONObject:payload
+        options:NSJSONWritingPrettyPrinted|NSJSONWritingSortedKeys error:nil];
+    if(!data)return nil;
+    NSDateFormatter *df=[NSDateFormatter new];
+    df.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    df.dateFormat=@"yyyyMMdd-HHmmss";
+    NSString *base=[NSString stringWithFormat:@"%@-%@",prefix,
+        [df stringFromDate:NSDate.date]];
+    for(int n=1;n<=99;n++){
+        NSString *name=n==1?[base stringByAppendingString:@".json"]
+            :[NSString stringWithFormat:@"%@-%d.json",base,n];
+        NSString *path=[folder stringByAppendingPathComponent:name];
+        if(LCUCSideloadWritePrivateFile(path,data))
+            return @{@"path":path,@"counts":counts,@"prefs":@(prefs.count),
+                     @"failed":dump[@"failed"]?:@0,@"diag":dump[@"diag"]?:@{}};
+        if(![NSFileManager.defaultManager fileExistsAtPath:path])return nil; // 非撞名失败
+    }
+    return nil;
+}
+
 // ---- WebDAV 配置：地址/用户名/文件夹存偏好，密码存钥匙串不落明文 ----
 static NSString *LCUCWebDAVPassword(BOOL write,NSString *value){
     NSDictionary *q=@{(id)kSecClass:(id)kSecClassGenericPassword,
@@ -4055,7 +4169,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
 
 // ---------- 设置页 ----------
 @interface LCUCSettingsVC : UITableViewController <UITextFieldDelegate,UIDocumentPickerDelegate>
-@property NSInteger backupMode; // 1备份选目录 2恢复选备份
+@property NSInteger backupMode; // 1备份选目录 2恢复选备份 3校验(本体/侧载自动识别) 4账户备份选目录 5账户恢复选文件
 @property NSString *notifStatus;
 @property void (^backupFinishHook)(BOOL ok,NSString *dest,NSString *msg,id prog); // WebDAV 上传接力
 @property NSString *pendingTempCleanup; // WebDAV 下载临时包，校验/恢复后清理
@@ -4711,7 +4825,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
           @"detail":LCUCHiddenOn()?LCUC_L(@"开"):LCUC_L(@"关"),
           @"feedback":LCUCHiddenOn()?LCUC_L(@"隐藏功能已关"):LCUC_L(@"隐藏功能已开"),
           @"action":^{ LCUCHiddenSetOn(!LCUCHiddenOn());
-              LCUC_LOG(@"debug hidden features=%d (session only)",LCUCHiddenOn());
+              LCUC_LOG(@"debug hidden features=%d (persisted)",LCUCHiddenOn());
               [ws reload]; }},
     ]};
     return @[status,ops,logs];
@@ -4734,19 +4848,24 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
 
 - (NSArray*)backupSections{
     __weak typeof(self) ws=self;
-    NSUInteger exclCount=(LCUCExcludeCacheOn()?1:0)+(LCUCExcludeTmpOn()?1:0)
-        +LCUCExcludedBundleIds().count;
+    BOOL keepOnly=LCUCKeepModeOn();
     NSString *davDetail=LCUCWebDAVConfigured()
         ?([NSURL URLWithString:[UD() stringForKey:@"LCUC.webdavURL"]].host?:LCUC_L(@"已配置"))
         :LCUC_L(@"未配置");
+    NSUInteger exclCount=(LCUCExcludeCacheOn()?1:0)+(LCUCExcludeTmpOn()?1:0)
+        +(LCUCExcludeSideStoreOn()?1:0)+LCUCExcludedBundleIds().count;
     NSMutableArray *rows=[NSMutableArray arrayWithObjects:
-        @{@"pair":@YES,@"leftTitle":LCUC_L(@"立即备份"),@"rightTitle":LCUC_L(@"恢复备份"),
-          @"leftAction":^{ ws.backupMode=1; [ws pickBackupFolder]; },
-          @"rightAction":^{ ws.backupMode=2; [ws pickBackupFolder]; }},
+        @{@"pair":@YES,
+          @"leftTitle":keepOnly?LCUC_L(@"侧载备份"):LCUC_L(@"立即备份"),
+          @"rightTitle":keepOnly?LCUC_L(@"侧载恢复"):LCUC_L(@"恢复备份"),
+          @"leftAction":^{ if(LCUCKeepModeOn())[ws sideloadPick:4];
+              else{ ws.backupMode=1; [ws pickBackupFolder]; } },
+          @"rightAction":^{ if(LCUCKeepModeOn())[ws sideloadPick:5];
+              else{ ws.backupMode=2; [ws pickBackupFolder]; } }},
         @{@"icon":@"checkmark.shield",@"color":UIColor.systemPurpleColor,
           @"title":LCUC_L(@"校验备份"),@"detail":LCUC_L(@"只校验，不恢复"),@"chevron":@YES,
           @"action":^{ ws.backupMode=3; [ws pickBackupFolder]; }},nil];
-    if(LCUCBackupLoadCheckpoint())
+    if(!keepOnly&&LCUCBackupLoadCheckpoint())
         [rows addObject:@{@"icon":@"arrow.clockwise",@"color":UIColor.systemGreenColor,
             @"title":LCUC_L(@"继续未完成备份"),@"detail":LCUC_L(@"断点续备，不从头来"),
             @"chevron":@YES,@"action":^{
@@ -4754,17 +4873,20 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
                 if(cp)[ws runBackupTo:cp[@"folder"] scoped:nil scopedOn:NO
                          overwriteOld:cp[@"oldPaths"] resume:cp];
             }}];
-    [rows addObject:@{@"icon":@"minus.circle",@"color":UIColor.systemOrangeColor,
-          @"title":LCUC_L(@"排除项"),
-          @"detail":exclCount?[NSString stringWithFormat:LCUC_L(@"已排除 %lu 项"),(unsigned long)exclCount]
-                             :LCUC_L(@"未排除"),
-          @"chevron":@YES,@"action":^{ [ws showBackupExclusions]; }}];
+    [rows addObject:@{@"icon":@"slider.horizontal.3",@"color":UIColor.systemOrangeColor,
+          @"title":LCUC_L(@"自定义"),
+          @"detail":keepOnly?LCUC_L(@"保留项已开启")
+              :(exclCount?[NSString stringWithFormat:LCUC_L(@"已排除 %lu 项"),(unsigned long)exclCount]
+                         :LCUC_L(@"未排除")),
+          @"chevron":@YES,@"action":^{ [ws showBackupCustom]; }}];
     [rows addObject:@{@"icon":@"cloud",@"color":UIColor.systemBlueColor,
           @"title":@"WebDAV",@"detail":davDetail,@"chevron":@YES,
-          @"action":^{ [ws showWebDAVOptions]; }}];
+          @"action":^{ [ws showWebDAVOptionsForMode:LCUCKeepModeOn()?1:0]; }}];
     return @[
       @{@"title":LCUC_L(@"备份与恢复"),
-        @"desc":LCUC_L(@"含账户与证书私钥，勿外传；备份前关闭多任务里的 App。可切后台，系统暂停后会自动续备。"),
+        @"desc":keepOnly
+            ?LCUC_L(@"保留项已开启：仅备份账户、证书与 Anisette 配置到单个文件，排除项失效。含 Apple ID 密码与证书私钥，勿外传。")
+            :LCUC_L(@"含账户与证书私钥，勿外传；备份前关闭多任务里的 App。可切后台，系统暂停后会自动续备。"),
         @"rows":rows},
       @{@"title":@"SMB",@"desc":LCUC_L(@"在「文件」App 连接 SMB 服务器后，备份选位置时选它的文件夹即可。"),
         @"rows":@[]}];
@@ -4776,22 +4898,27 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     vc.sections=[self backupSections];
     [self.navigationController pushViewController:vc animated:YES];
 }
-// 排除项页：缓存/tmp 开关 + 按 App 勾选（大小异步算）
-- (void)showBackupExclusions{
-    __weak typeof(self) ws=self;
-    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"排除项");
+// 自定义页：上方保留项开关（默认关）+ 排除项（缓存/tmp + 按 App 勾选，大小异步算）
+- (void)showBackupCustom{
+    LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"自定义");
     __block NSArray *entries=nil;
     __block NSMutableDictionary *sizes=[NSMutableDictionary dictionary];
     __block NSMutableDictionary *appIcons=[NSMutableDictionary dictionary];
     vc.rebuild=^NSArray*{
+        BOOL keepOnly=LCUCKeepModeOn();
         NSMutableArray *rows=[NSMutableArray arrayWithObjects:
           @{@"icon":@"trash",@"color":UIColor.systemOrangeColor,@"title":LCUC_L(@"缓存"),
-            @"detail":LCUC_L(@"Library/Caches 等可再生缓存"),@"switchOn":@(LCUCExcludeCacheOn()),
+            @"detail":LCUC_L(@"Library/Caches 等可再生缓存"),@"switchOn":@(LCUCExcludeCacheOn()),@"dim":@(keepOnly),
             @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeCache"];
                 [UD() synchronize]; }},
           @{@"icon":@"clock",@"color":UIColor.systemGrayColor,@"title":LCUC_L(@"临时文件 tmp"),
-            @"detail":LCUC_L(@"tmp 目录"),@"switchOn":@(LCUCExcludeTmpOn()),
+            @"detail":LCUC_L(@"tmp 目录"),@"switchOn":@(LCUCExcludeTmpOn()),@"dim":@(keepOnly),
             @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeTmp"];
+                [UD() synchronize]; }},
+          @{@"icon":@"app.badge",@"color":UIColor.systemPurpleColor,@"title":@"SideStore",
+            @"detail":LCUC_L(@"仅排除 SideStore 本体，账户与数据保留，避免旧签名"),
+            @"switchOn":@(LCUCExcludeSideStoreOn()),@"dim":@(keepOnly),
+            @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeSideStore"];
                 [UD() synchronize]; }},nil];
         NSArray *excluded=LCUCExcludedBundleIds();
         NSMutableArray *appRows=[NSMutableArray array];
@@ -4805,7 +4932,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
             if(![e[@"dataConfirmed"] boolValue])
                 detail=[detail stringByAppendingString:LCUC_L(@" · 数据容器未确认，仅排除本体")];
             NSMutableDictionary *row=[@{@"icon":@"app",@"color":UIColor.systemIndigoColor,
-                @"title":e[@"name"],@"detail":detail} mutableCopy];
+                @"title":e[@"name"],@"detail":detail,@"dim":@(keepOnly)} mutableCopy];
             if(appIcons[bid])row[@"image"]=appIcons[bid];
             [appRows addObject:row];
             [row addEntriesFromDictionary:@{
@@ -4818,11 +4945,39 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
                     [UD() synchronize];
                 }}];
         }
-        return @[
-          @{@"title":LCUC_L(@"排除项"),
-            @"desc":LCUC_L(@"默认全量备份。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。"),
-            @"rows":rows},
-          @{@"title":LCUC_L(@"按 App 排除（本体+数据）"),@"desc":@"",@"rows":appRows}];
+        NSMutableArray *sections=[NSMutableArray array];
+        if(LCUCBackupHasSideStore()){
+            NSMutableArray *keepRows=[NSMutableArray arrayWithObject:
+              @{@"icon":@"person.badge.key",@"color":UIColor.systemTealColor,
+                @"title":LCUC_L(@"保留项"),@"detail":keepOnly?LCUC_L(@"开"):LCUC_L(@"关"),
+                @"switchOn":@(keepOnly),
+                @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupKeepOnly"];
+                    [UD() synchronize]; }}];
+            if(keepOnly){
+                NSArray *cats=@[
+                  @[LCUCSideloadCatAccount,@"person.crop.circle",UIColor.systemBlueColor,
+                    LCUC_L(@"SideStore 账户"),LCUC_L(@"Apple ID 邮箱与密码等")],
+                  @[LCUCSideloadCatCert,@"rosette",UIColor.systemOrangeColor,
+                    LCUC_L(@"签名证书"),LCUC_L(@"签名证书与私钥、导入证书")],
+                  @[LCUCSideloadCatAnisette,@"server.rack",UIColor.systemIndigoColor,
+                    LCUC_L(@"Anisette 服务器"),LCUC_L(@"服务器地址与 adiPb 等配置")]];
+                for(NSArray *c in cats){
+                    NSString *cat=c[0];
+                    [keepRows addObject:@{@"icon":c[1],@"color":c[2],@"title":c[3],
+                        @"detail":c[4],@"checkOn":@(LCUCSideloadKeep(cat)),
+                        @"action":^{ LCUCSideloadSetKeep(cat,!LCUCSideloadKeep(cat)); }}];
+                }
+            }
+            [sections addObject:@{@"title":LCUC_L(@"保留项"),
+                @"desc":LCUC_L(@"默认关闭。开启后所有排除项失效，仅备份勾选的保留项到单个文件（不含 App 与数据），恢复与 WebDAV 备份/恢复也只处理这份账户备份，校验本体包与侧载包都能选。文件含 Apple ID 密码与证书私钥，务必保管好，不要外传。"),
+                @"rows":keepRows}];
+        }
+        [sections addObject:@{@"title":LCUC_L(@"排除项"),
+            @"desc":keepOnly?LCUC_L(@"保留项已开启，排除项已失效。")
+                :LCUC_L(@"默认排除缓存、临时文件与 SideStore 本体。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。"),
+            @"rows":rows}];
+        [sections addObject:@{@"title":LCUC_L(@"按 App 排除（本体+数据）"),@"desc":@"",@"rows":appRows}];
+        return sections;
     };
     vc.sections=vc.rebuild();
     [self.navigationController pushViewController:vc animated:YES];
@@ -4843,8 +4998,291 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
         }
     });
 }
+// 账户备份走自定义页保留项模式（LCUCKeepModeOn），不再单独成页
+- (void)sideloadPick:(NSInteger)mode{
+    NSDictionary *keep=LCUCSideloadKeepDict();
+    if(![keep[LCUCSideloadCatAccount] boolValue]&&![keep[LCUCSideloadCatCert] boolValue]
+       &&![keep[LCUCSideloadCatAnisette] boolValue]){
+        [self webdavAlert:LCUC_L(@"侧载信息备份")
+            message:LCUC_L(@"请至少勾选一项保留项。")];
+        return;
+    }
+    self.backupMode=mode; [self pickBackupFolder];
+}
+// 同本体备份：同目录已有侧载包才问覆盖/保留两者/取消，没有直接备份。
+// 覆盖也绝不先删旧——新包写成并自校验通过后才删（见 runSideloadBackupTo 收尾）。
+- (void)confirmSideloadBackupTo:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSArray *existing=LCUCSideloadExistingInFolder(folder);
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(!existing.count){
+                [self runSideloadBackupTo:folder scoped:url scopedOn:scoped overwriteOld:nil];
+                return;
+            }
+            NSDictionary *latest=existing.firstObject;
+            NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"yyyy-MM-dd HH:mm";
+            NSString *when=[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:[latest[@"created"] longLongValue]]];
+            NSMutableArray *oldPaths=[NSMutableArray array];
+            for(NSDictionary *b in existing)[oldPaths addObject:b[@"path"]];
+            UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"已有备份")
+                message:[NSString stringWithFormat:LCUC_L(@"该位置已有 %lu 份侧载备份，最新一份：%@（%@）。覆盖将只保留新备份；保留两者则新建一份，旧备份不动。"),
+                    (unsigned long)existing.count,latest[@"name"],when]
+                preferredStyle:UIAlertControllerStyleAlert];
+            __weak typeof(self) ws=self;
+            [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"覆盖") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
+                [ws runSideloadBackupTo:folder scoped:url scopedOn:scoped overwriteOld:oldPaths]; }]];
+            [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"保留两者") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a){
+                [ws runSideloadBackupTo:folder scoped:url scopedOn:scoped overwriteOld:nil]; }]];
+            [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){
+                if(scoped)[url stopAccessingSecurityScopedResource]; }]];
+            [(self.navigationController.topViewController?:self) presentViewController:ac animated:YES completion:nil];
+        });
+    });
+}
+- (void)runSideloadBackupTo:(NSString*)folder scoped:(NSURL*)url scopedOn:(BOOL)scoped
+               overwriteOld:(NSArray*)oldPaths{
+    NSDictionary *keep=LCUCSideloadKeepDict();
+    LCUCProgressVC *prog=[self presentBackupProgress:LCUC_L(@"侧载信息备份")];
+    [prog updateStage:LCUC_L(@"导出钥匙串…") fraction:0.3 files:0 totalFiles:0
+        bytes:0 totalBytes:0 current:nil eta:NO];
+    __weak typeof(self) ws=self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSDictionary *r=LCUCSideloadWriteToFolder(folder,@"SideStoreInfoBackup",keep);
+        NSDictionary *counts=r[@"counts"];
+        LCUC_LOG(@"sideload diag exported=%lu generic=%lu queriesOK=%lu missingEnt=%lu notFound=%lu team=%d",
+            (unsigned long)[r[@"diag"][@"exported"] unsignedIntegerValue],
+            (unsigned long)[r[@"diag"][@"generic"] unsignedIntegerValue],
+            (unsigned long)[r[@"diag"][@"queriesOK"] unsignedIntegerValue],
+            (unsigned long)[r[@"diag"][@"missingEntitlement"] unsignedIntegerValue],
+            (unsigned long)[r[@"diag"][@"notFound"] unsignedIntegerValue],
+            [r[@"diag"][@"teamFound"] boolValue]);
+        LCUC_LOG(@"sideload backup account=%lu cert=%lu anisette=%lu prefs=%lu failed=%lu empty=%d ok=%d",
+            (unsigned long)[counts[LCUCSideloadCatAccount] unsignedIntegerValue],
+            (unsigned long)[counts[LCUCSideloadCatCert] unsignedIntegerValue],
+            (unsigned long)[counts[LCUCSideloadCatAnisette] unsignedIntegerValue],
+            (unsigned long)[r[@"prefs"] unsignedIntegerValue],
+            (unsigned long)[r[@"failed"] unsignedIntegerValue],
+            [r[@"empty"] boolValue],r[@"path"]!=nil);
+        // 覆盖收尾：新包写成且回读自校验（format 合法）才删旧包，失败/空包旧包不动
+        BOOL succeeded=r[@"path"]&&![r[@"empty"] boolValue]
+            &&LCUCSideloadPayloadAtPath(r[@"path"])!=nil;
+        NSArray *overwriteFailed=LCUCSideloadFinishOverwrite(folder,oldPaths,r[@"path"],succeeded);
+        LCUC_LOG(@"sideload overwrite old=%lu failed=%lu succeeded=%d",
+            (unsigned long)oldPaths.count,(unsigned long)overwriteFailed.count,succeeded);
+        [prog updateStage:nil fraction:0.99 files:0 totalFiles:0
+            bytes:0 totalBytes:0 current:nil eta:NO];
+        [prog finish:^{
+            if(scoped)[url stopAccessingSecurityScopedResource];
+            if(!r){ [ws webdavAlert:LCUC_L(@"侧载信息备份未完成")
+                message:[LCUC_L(@"无法在所选位置创建侧载信息文件。")
+                    stringByAppendingString:oldPaths.count?LCUC_L(@"\n旧备份未动。"):@""]]; return; }
+            if([r[@"empty"] boolValue]){ [ws webdavAlert:LCUC_L(@"没找到侧载信息")
+                message:[LCUC_L(@"未检测到已勾选保留项的 SideStore 账户/证书/Anisette 配置，未生成文件。")
+                    stringByAppendingString:oldPaths.count?LCUC_L(@"\n旧备份未动。"):@""]];
+                return; }
+            NSMutableString *msg=[NSMutableString stringWithFormat:
+                LCUC_L(@"账户 %lu 项 · 证书 %lu 项 · Anisette %lu 项（配置 %lu 项）\n%@\n含 Apple ID 密码与证书私钥，务必保管好，不要外传。"),
+                (unsigned long)[counts[LCUCSideloadCatAccount] unsignedIntegerValue],
+                (unsigned long)[counts[LCUCSideloadCatCert] unsignedIntegerValue],
+                (unsigned long)[counts[LCUCSideloadCatAnisette] unsignedIntegerValue],
+                (unsigned long)[r[@"prefs"] unsignedIntegerValue],r[@"path"]];
+            if([r[@"failed"] unsignedIntegerValue])
+                [msg appendFormat:LCUC_L(@"\n钥匙串导出有 %lu 项不可导出（如 SEP 密钥，可能与侧载无关）。"),
+                    (unsigned long)[r[@"failed"] unsignedIntegerValue]];
+            if(oldPaths.count&&!overwriteFailed.count)
+                [msg appendFormat:LCUC_L(@"\n已覆盖旧备份 %lu 份。"),(unsigned long)oldPaths.count];
+            else if(overwriteFailed.count)
+                [msg appendFormat:LCUC_L(@"\n新备份已完成，但 %lu 份旧备份没删掉：%@。"),
+                    (unsigned long)overwriteFailed.count,[overwriteFailed componentsJoinedByString:@"、"]];
+            [ws webdavAlert:overwriteFailed.count?LCUC_L(@"备份完成（旧备份未删净）")
+                :LCUC_L(@"侧载信息备份完成") message:msg];
+        }];
+    });
+}
+- (void)validateSideloadFrom:(NSString*)path scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    NSData *data=[NSData dataWithContentsOfFile:path];
+    id payload=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
+    NSArray *items=[payload isKindOfClass:NSDictionary.class]
+        ?payload[@"keychain"][@"items"]:nil;
+    if(scoped)[url stopAccessingSecurityScopedResource];
+    if(![payload isKindOfClass:NSDictionary.class]
+       ||![payload[@"format"] isEqual:@"lcuc-sideload-1"]
+       ||![items isKindOfClass:NSArray.class]){
+        [self webdavAlert:LCUC_L(@"侧载信息文件无效")
+            message:LCUC_L(@"请选择「仅备份侧载信息」生成的 SideStoreInfoBackup-*.json 文件。")];
+        return;
+    }
+    NSDictionary *counts=LCUCSideloadCounts(items);
+    NSUInteger prefs=[payload[@"anisettePrefs"] isKindOfClass:NSArray.class]
+        ?[payload[@"anisettePrefs"] count]:0;
+    if(LCUCSideloadCountsAreEmpty(counts)){
+        [self webdavAlert:LCUC_L(@"侧载信息文件无效")
+            message:LCUC_L(@"该文件是空包（账户/证书/Anisette 均为 0 项），不能用于恢复。")];
+        return;
+    }
+    NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"yyyy-MM-dd HH:mm";
+    NSString *when=[payload[@"created"] isKindOfClass:NSNumber.class]
+        ?[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:
+            [payload[@"created"] doubleValue]]]:@"";
+    [self webdavAlert:LCUC_L(@"校验通过")
+        message:[NSString stringWithFormat:
+            LCUC_L(@"%@\n备份时间：%@\n账户 %lu 项 · 证书 %lu 项 · Anisette %lu 项（配置 %lu 项）。只校验，未恢复。"),
+            path.lastPathComponent,when,
+            (unsigned long)[counts[LCUCSideloadCatAccount] unsignedIntegerValue],
+            (unsigned long)[counts[LCUCSideloadCatCert] unsignedIntegerValue],
+            (unsigned long)[counts[LCUCSideloadCatAnisette] unsignedIntegerValue],
+            (unsigned long)prefs]];
+}
+- (void)confirmSideloadRestoreFrom:(NSString*)path scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    NSData *data=[NSData dataWithContentsOfFile:path];
+    id payload=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
+    NSArray *items=[payload isKindOfClass:NSDictionary.class]
+        ?payload[@"keychain"][@"items"]:nil;
+    if(![payload isKindOfClass:NSDictionary.class]
+       ||![payload[@"format"] isEqual:@"lcuc-sideload-1"]
+       ||![items isKindOfClass:NSArray.class]){
+        if(scoped)[url stopAccessingSecurityScopedResource];
+        [self webdavAlert:LCUC_L(@"侧载信息文件无效")
+            message:LCUC_L(@"请选择「仅备份侧载信息」生成的 SideStoreInfoBackup-*.json 文件。")];
+        return;
+    }
+    NSDictionary *keep=LCUCSideloadKeepDict();
+    NSArray *filtered=LCUCSideloadFilterItems(items,keep);
+    NSArray *prefs=[keep[LCUCSideloadCatAnisette] boolValue]
+        &&[payload[@"anisettePrefs"] isKindOfClass:NSArray.class]
+        ?payload[@"anisettePrefs"]:@[];
+    NSDictionary *counts=LCUCSideloadCounts(filtered);
+    if(LCUCSideloadCountsAreEmpty(counts)){
+        if(scoped)[url stopAccessingSecurityScopedResource];
+        [self webdavAlert:LCUC_L(@"侧载信息文件无效")
+            message:LCUC_L(@"该文件里没有已勾选保留项的内容，现有数据未动。")];
+        return;
+    }
+    NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"yyyy-MM-dd HH:mm";
+    NSString *when=[payload[@"created"] isKindOfClass:NSNumber.class]
+        ?[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:
+            [payload[@"created"] doubleValue]]]:@"";
+    UIAlertController *ac=[UIAlertController
+        alertControllerWithTitle:LCUC_L(@"仅恢复侧载信息")
+        message:[NSString stringWithFormat:
+            LCUC_L(@"%@\n备份时间：%@\n将导入已勾选保留项：账户 %lu 项 · 证书 %lu 项 · Anisette %lu 项（配置 %lu 项）。未勾选项保留现状。\n恢复前会自动备份当前侧载信息到同目录 pre-restore 文件。"),
+            path.lastPathComponent,when,
+            (unsigned long)[counts[LCUCSideloadCatAccount] unsignedIntegerValue],
+            (unsigned long)[counts[LCUCSideloadCatCert] unsignedIntegerValue],
+            (unsigned long)[counts[LCUCSideloadCatAnisette] unsignedIntegerValue],
+            (unsigned long)prefs.count]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) ws=self;
+    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消")
+        style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){
+            if(scoped)[url stopAccessingSecurityScopedResource]; }]];
+    [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"恢复")
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
+            [ws runSideloadRestorePayload:payload path:path scoped:url scopedOn:scoped];
+        }]];
+    [(self.navigationController.topViewController?:self)
+        presentViewController:ac animated:YES completion:nil];
+}
+- (void)runSideloadRestorePayload:(NSDictionary*)payload path:(NSString*)path
+                           scoped:(NSURL*)url scopedOn:(BOOL)scoped{
+    NSDictionary *keep=LCUCSideloadKeepDict();
+    LCUCProgressVC *prog=[self presentBackupProgress:LCUC_L(@"仅恢复侧载信息")];
+    [prog updateStage:LCUC_L(@"备份当前侧载信息…") fraction:0.2 files:0 totalFiles:0
+        bytes:0 totalBytes:0 current:nil eta:NO];
+    __weak typeof(self) ws=self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        // 先自动备份当前全部侧载信息（不按保留项过滤，方便完整回滚）到同目录；
+        // 单文件授权写不了同目录时落插件目录，绝不跳过这步直接恢复。
+        NSDictionary *allKeep=@{LCUCSideloadCatAccount:@YES,LCUCSideloadCatCert:@YES,
+                                LCUCSideloadCatAnisette:@YES};
+        NSDictionary *pre=LCUCSideloadWriteToFolder(path.stringByDeletingLastPathComponent,
+            @"SideStoreInfo-pre-restore",allKeep);
+        BOOL preFallback=NO;
+        if(!pre[@"path"]){
+            NSString *dir=[LCUCPluginRoot(LCUCDocuments())
+                stringByAppendingPathComponent:@"sideload"];
+            [NSFileManager.defaultManager createDirectoryAtPath:dir
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            pre=LCUCSideloadWriteToFolder(dir,@"SideStoreInfo-pre-restore",allKeep);
+            preFallback=pre[@"path"]!=nil;
+        }
+        if(!pre[@"path"]&&![pre[@"empty"] boolValue]){
+            LCUC_LOG(@"sideload restore aborted: pre-restore backup failed");
+            [prog finish:^{
+                if(scoped)[url stopAccessingSecurityScopedResource];
+                [ws webdavAlert:LCUC_L(@"侧载信息恢复未完成")
+                    message:LCUC_L(@"恢复前备份当前侧载信息失败，已取消恢复，现有数据未动。")];
+            }];
+            return;
+        }
+        [prog updateStage:LCUC_L(@"导入钥匙串…") fraction:0.6 files:0 totalFiles:0
+            bytes:0 totalBytes:0 current:nil eta:NO];
+        // 重新分类过滤：文件里混入的非 SideStore 项/未勾选项一律不导入
+        NSArray *filtered=LCUCSideloadFilterItems(payload[@"keychain"][@"items"],keep);
+        NSDictionary *imp=filtered.count
+            ?LCUCKeychainImport(@{@"items":filtered})
+            :@{@"ok":@0,@"failed":@0,@"fallback":@0};
+        NSUInteger prefOk=0,prefFailed=0;
+        if([keep[LCUCSideloadCatAnisette] boolValue]
+           &&[payload[@"anisettePrefs"] isKindOfClass:NSArray.class]){
+            NSArray *entries=payload[@"anisettePrefs"];
+            NSDictionary *pr=LCUCSideloadRestorePrefs(entries,LCUCBackupRoots());
+            prefOk=[pr[@"ok"] unsignedIntegerValue];
+            prefFailed=[pr[@"failed"] unsignedIntegerValue];
+            // fallback（defaults/suite 来源或根不存在）写回 defaults/suite；
+            // 文件落点的键也同步进对应 suite，防 cfprefsd 缓存旧值覆盖恢复结果
+            for(NSDictionary *e in entries){
+                if(!LCUCSideloadIsAnisettePrefKey(e[@"key"],
+                       [e[@"source"] lastPathComponent]))continue;
+                id value=LCUCSideloadValueFromJSONSafe(e[@"value"]); if(!value)continue;
+                NSString *source=e[@"source"];
+                BOOL isFallback=[pr[@"fallback"] containsObject:e];
+                if([source hasPrefix:@"suite:"]){
+                    NSUserDefaults *d=[[NSUserDefaults alloc]
+                        initWithSuiteName:[source substringFromIndex:6]];
+                    if(d){ [d setObject:value forKey:e[@"key"]]; [d synchronize];
+                           if(isFallback)prefOk++; }
+                    else if(isFallback)prefFailed++;
+                }else if([source isEqual:@"defaults"]||isFallback){
+                    [UD() setObject:value forKey:e[@"key"]];
+                    [NSUserDefaults.standardUserDefaults setObject:value forKey:e[@"key"]];
+                    if(isFallback)prefOk++;
+                }else{
+                    NSString *suite=[[source lastPathComponent] stringByDeletingPathExtension];
+                    NSUserDefaults *d=[suite isEqual:NSBundle.mainBundle.bundleIdentifier]
+                        ?NSUserDefaults.standardUserDefaults
+                        :[[NSUserDefaults alloc] initWithSuiteName:suite];
+                    if(d){ [d setObject:value forKey:e[@"key"]]; [d synchronize]; }
+                }
+            }
+            [UD() synchronize]; [NSUserDefaults.standardUserDefaults synchronize];
+        }
+        NSUInteger ok=[imp[@"ok"] unsignedIntegerValue];
+        NSUInteger failed=[imp[@"failed"] unsignedIntegerValue]+prefFailed;
+        LCUC_LOG(@"sideload restore ok=%lu failed=%lu prefOk=%lu prefFailed=%lu preFallback=%d preEmpty=%d",
+            (unsigned long)ok,(unsigned long)[imp[@"failed"] unsignedIntegerValue],
+            (unsigned long)prefOk,(unsigned long)prefFailed,preFallback,
+            [pre[@"empty"] boolValue]);
+        [prog updateStage:nil fraction:0.99 files:0 totalFiles:0
+            bytes:0 totalBytes:0 current:nil eta:NO];
+        [prog finish:^{
+            if(scoped)[url stopAccessingSecurityScopedResource];
+            NSMutableString *msg=[NSMutableString stringWithFormat:
+                LCUC_L(@"导入钥匙串 %lu 项，失败 %lu 项；Anisette 配置 %lu 项。"),
+                (unsigned long)ok,(unsigned long)failed,(unsigned long)prefOk];
+            if(pre[@"path"])
+                [msg appendFormat:LCUC_L(@"\n恢复前备份：%@%@"),pre[@"path"],
+                    preFallback?LCUC_L(@"（同目录不可写，已改存插件目录）"):@""];
+            else
+                [msg appendString:LCUC_L(@"\n恢复前无现有侧载信息，未生成 pre-restore 文件。")];
+            [msg appendString:LCUC_L(@"\n请重启 LiveContainer / SideStore 后再刷新确认。")];
+            [ws webdavAlert:failed?LCUC_L(@"侧载信息恢复完成（有失败）")
+                                   :LCUC_L(@"侧载信息恢复完成") message:msg];
+        }];
+    });
+}
 // WebDAV 页：配置 + 测试/备份/恢复/校验
-- (void)showWebDAVOptions{
+- (void)showWebDAVOptionsForMode:(NSInteger)mode{
     __weak typeof(self) ws=self;
     LCUCListVC *vc=[LCUCListVC new]; vc.title=@"WebDAV";
     vc.rebuild=^NSArray*{
@@ -4871,10 +5309,10 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
           @{@"title":LCUC_L(@"WebDAV 备份"),@"desc":@"",@"rows":@[
             @{@"icon":@"icloud.and.arrow.up",@"color":UIColor.systemGreenColor,
               @"title":LCUC_L(@"备份到 WebDAV"),@"chevron":@YES,
-              @"action":^{ [ws webdavBackup]; }},
+              @"action":^{ mode==1?[ws webdavSideloadBackup]:[ws webdavBackup]; }},
             @{@"icon":@"icloud.and.arrow.down",@"color":UIColor.systemRedColor,
               @"title":LCUC_L(@"从 WebDAV 恢复"),@"chevron":@YES,
-              @"action":^{ [ws webdavRestoreList]; }},
+              @"action":^{ mode==1?[ws webdavSideloadRestoreList]:[ws webdavRestoreList]; }},
             @{@"icon":@"checkmark.shield",@"color":UIColor.systemPurpleColor,
               @"title":LCUC_L(@"校验 WebDAV 最新包"),@"detail":LCUC_L(@"只校验，不恢复"),
               @"chevron":@YES,@"action":^{ [ws webdavValidateLatest]; }}]}];
@@ -5036,6 +5474,129 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
             }];
         }];
 }
+- (void)webdavSideloadBackup{
+    NSDictionary *keep=LCUCSideloadKeepDict();
+    if(![keep[LCUCSideloadCatAccount] boolValue]&&![keep[LCUCSideloadCatCert] boolValue]
+       &&![keep[LCUCSideloadCatAnisette] boolValue]){
+        [self webdavAlert:LCUC_L(@"账户备份") message:LCUC_L(@"请至少勾选一项保留项。")];
+        return;
+    }
+    LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
+    __weak typeof(self) ws=self;
+    [client listEntries:^(NSArray *entries,NSString *error){
+        if(error){ [ws webdavAlert:LCUC_L(@"备份未完成") message:error]; return; }
+        NSArray *old=LCUCWebDAVSideloadEntries(entries);
+        if(!old.count){ [ws webdavSideloadGenerateAndUpload:client overwriteOld:@[]]; return; }
+        NSMutableArray *oldNames=[NSMutableArray array];
+        for(NSDictionary *b in old)[oldNames addObject:b[@"name"]];
+        UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"已有备份")
+            message:[NSString stringWithFormat:LCUC_L(@"WebDAV 上已有 %lu 份账户备份，最新一份：%@。覆盖将只保留新备份；保留两者则新建一份，旧备份不动。"),
+                (unsigned long)old.count,old.firstObject[@"name"]]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"覆盖") style:UIAlertActionStyleDestructive
+            handler:^(UIAlertAction *a){ [ws webdavSideloadGenerateAndUpload:client overwriteOld:oldNames]; }]];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"保留两者") style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a){ [ws webdavSideloadGenerateAndUpload:client overwriteOld:@[]]; }]];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+        [(ws.navigationController.topViewController?:ws) presentViewController:ac animated:YES completion:nil];
+    }];
+}
+- (void)webdavSideloadGenerateAndUpload:(LCUCWebDAVClient*)client overwriteOld:(NSArray*)oldNames{
+    __weak typeof(self) ws=self;
+    LCUCProgressVC *prog=[self presentBackupProgress:LCUC_L(@"账户备份")];
+    [prog updateStage:LCUC_L(@"导出钥匙串…") fraction:0.2 files:0 totalFiles:1
+        bytes:0 totalBytes:0 current:nil eta:NO];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSString *tmpDir=[NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"lcuc-webdav-sideload-%@",NSUUID.UUID.UUIDString]];
+        [NSFileManager.defaultManager createDirectoryAtPath:tmpDir
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        NSDictionary *r=LCUCSideloadWriteToFolder(tmpDir,@"SideStoreInfoBackup",LCUCSideloadKeepDict());
+        NSString *path=r[@"path"];
+        if(!path||[r[@"empty"] boolValue]){
+            [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+            [prog finish:^{ [ws webdavAlert:LCUC_L(@"没找到侧载信息")
+                message:LCUC_L(@"未检测到已勾选保留项的 SideStore 账户/证书/Anisette 配置，未生成文件。")]; }];
+            return;
+        }
+        unsigned long long total=[[NSFileManager.defaultManager
+            attributesOfItemAtPath:path error:nil][NSFileSize] unsignedLongLongValue];
+        [prog updateStage:LCUC_L(@"上传到 WebDAV…") fraction:0.5 files:0 totalFiles:1
+            bytes:0 totalBytes:total current:path.lastPathComponent eta:YES];
+        [client uploadFile:path filename:path.lastPathComponent
+            progress:^(unsigned long long sent,unsigned long long tot){
+                [prog updateStage:nil fraction:0.5+0.5*LCUCProgressFraction(sent,tot?:total,NO)
+                    files:0 totalFiles:1 bytes:sent totalBytes:tot?:total
+                    current:path.lastPathComponent eta:YES];
+            } done:^(BOOL upOk,NSString *error){
+                if(!upOk){
+                    [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+                    [prog finish:^{ [ws webdavAlert:LCUC_L(@"上传失败，旧备份未动") message:error]; }];
+                    return;
+                }
+                [client verifyRemoteSize:path.lastPathComponent expected:total
+                    done:^(BOOL vOk,NSString *vErr){
+                    if(!vOk){
+                        [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+                        [prog finish:^{ [ws webdavAlert:LCUC_L(@"上传校验失败，旧备份未动") message:vErr]; }];
+                        return;
+                    }
+                    __block NSUInteger left=oldNames.count;
+                    NSMutableArray *delFailed=[NSMutableArray array];
+                    void (^finishAll)(void)=^{
+                        [NSFileManager.defaultManager removeItemAtPath:tmpDir error:nil];
+                        [prog finish:^{
+                            NSString *msg=[NSString stringWithFormat:LCUC_L(@"已上传到 WebDAV：%@"),path.lastPathComponent];
+                            if(oldNames.count&&!delFailed.count)
+                                msg=[msg stringByAppendingFormat:LCUC_L(@"\n已覆盖旧备份 %lu 份。"),
+                                    (unsigned long)oldNames.count];
+                            else if(delFailed.count)
+                                msg=[msg stringByAppendingFormat:LCUC_L(@"\n新备份已上传，但 %lu 份旧备份没删掉：%@。"),
+                                    (unsigned long)delFailed.count,[delFailed componentsJoinedByString:@"、"]];
+                            [ws webdavAlert:LCUC_L(@"备份完成") message:msg];
+                        }];
+                    };
+                    if(!left){ finishAll(); return; }
+                    for(NSString *name in oldNames)
+                        [client deleteFile:name done:^(BOOL dOk,NSString *dErr){
+                            if(!dOk)[delFailed addObject:name];
+                            if(--left==0)finishAll();
+                        }];
+                }];
+            }];
+    });
+}
+- (void)webdavSideloadRestoreList{
+    LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
+    __weak typeof(self) ws=self;
+    [client listEntries:^(NSArray *entries,NSString *error){
+        if(error){ [ws webdavAlert:LCUC_L(@"读取 WebDAV 失败") message:error]; return; }
+        NSArray *backups=LCUCWebDAVSideloadEntries(entries);
+        if(!backups.count){ [ws webdavAlert:LCUC_L(@"没找到备份包")
+            message:LCUC_L(@"WebDAV 远程文件夹里没有账户备份文件。")]; return; }
+        UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"从 WebDAV 恢复")
+            message:LCUC_L(@"选择要恢复的备份包") preferredStyle:UIAlertControllerStyleActionSheet];
+        NSDateFormatter *df=[NSDateFormatter new]; df.dateFormat=@"yyyy-MM-dd HH:mm";
+        for(NSDictionary *b in backups){
+            NSString *when=[b[@"modified"] longLongValue]
+                ?[df stringFromDate:[NSDate dateWithTimeIntervalSince1970:[b[@"modified"] doubleValue]]]:@"";
+            NSString *title=[NSString stringWithFormat:@"%@\n%@ · %@",b[@"name"],when,
+                [[NSByteCountFormatter new] stringFromByteCount:(long long)[b[@"size"] unsignedLongLongValue]]];
+            [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a){
+                    [ws webdavDownload:b then:^(NSString *path){
+                        [ws confirmSideloadRestoreFrom:path scoped:nil scopedOn:NO];
+                    }];
+                }]];
+        }
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+        UIViewController *top=ws.navigationController.topViewController?:ws;
+        ac.popoverPresentationController.sourceView=top.view;
+        ac.popoverPresentationController.sourceRect=CGRectMake(CGRectGetMidX(top.view.bounds),CGRectGetMidY(top.view.bounds),1,1);
+        ac.popoverPresentationController.permittedArrowDirections=0;
+        [top presentViewController:ac animated:YES completion:nil];
+    }];
+}
 - (void)webdavRestoreList{
     LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
     __weak typeof(self) ws=self;
@@ -5070,13 +5631,16 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
 - (void)webdavValidateLatest{
     LCUCWebDAVClient *client=[self webdavClientOrAlert]; if(!client)return;
     __weak typeof(self) ws=self;
-    [client listBackups:^(NSArray *entries,NSString *error){
+    [client listEntries:^(NSArray *entries,NSString *error){
         if(error){ [ws webdavAlert:LCUC_L(@"读取 WebDAV 失败") message:error]; return; }
-        NSArray *backups=LCUCWebDAVBackupEntries(entries);
+        NSArray *backups=LCUCWebDAVAllBackupEntries(entries);
         if(!backups.count){ [ws webdavAlert:LCUC_L(@"没找到备份包")
             message:LCUC_L(@"WebDAV 远程文件夹里没有备份包。")]; return; }
-        [ws webdavDownload:backups.firstObject then:^(NSString *path){
-            [ws validateBackupFrom:path scoped:nil scopedOn:NO];
+        NSDictionary *latest=backups.firstObject;
+        [ws webdavDownload:latest then:^(NSString *path){
+            if([latest[@"name"] hasSuffix:@".json"])
+                [ws validateSideloadFrom:path scoped:nil scopedOn:NO];
+            else [ws validateBackupFrom:path scoped:nil scopedOn:NO];
         }];
     }];
 }
@@ -5086,8 +5650,12 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     self.pendingTempCleanup=nil;
 }
 - (void)pickBackupFolder{
-    // 备份选目标文件夹；恢复/校验选 .zip 包（兼容旧文件夹备份）
-    NSArray *types=self.backupMode==1?@[UTTypeFolder]:@[UTTypeFolder,UTTypeZIP];
+    // 备份/侧载备份选目标文件夹；恢复/校验选 .zip 包（兼容旧文件夹备份）；
+    // 侧载恢复选单文件 .json
+    // 校验(3)本体包与侧载包都能选，自动识别；恢复本体只选 zip/文件夹
+    NSArray *types=(self.backupMode==1||self.backupMode==4)?@[UTTypeFolder]
+        :(self.backupMode==5?@[UTTypeJSON]
+        :(self.backupMode==3?@[UTTypeFolder,UTTypeZIP,UTTypeJSON]:@[UTTypeFolder,UTTypeZIP]));
     UIDocumentPickerViewController *pk=[[UIDocumentPickerViewController alloc]
         initForOpeningContentTypes:types asCopy:NO];
     pk.delegate=self; pk.allowsMultipleSelection=NO;
@@ -5097,7 +5665,13 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     NSURL *url=urls.firstObject; if(!url)return;
     BOOL scoped=[url startAccessingSecurityScopedResource];
     if(self.backupMode==1)[self confirmBackupTo:url.path scoped:url scopedOn:scoped];
-    else if(self.backupMode==3)[self validateBackupFrom:url.path scoped:url scopedOn:scoped];
+    else if(self.backupMode==3){
+        if([url.path.pathExtension.lowercaseString isEqual:@"json"])
+            [self validateSideloadFrom:url.path scoped:url scopedOn:scoped];
+        else [self validateBackupFrom:url.path scoped:url scopedOn:scoped];
+    }
+    else if(self.backupMode==4)[self confirmSideloadBackupTo:url.path scoped:url scopedOn:scoped];
+    else if(self.backupMode==5)[self confirmSideloadRestoreFrom:url.path scoped:url scopedOn:scoped];
     else [self confirmRestoreFrom:url.path scoped:url scopedOn:scoped];
 }
 - (LCUCProgressVC*)presentBackupProgress:(NSString*)title{
@@ -5213,9 +5787,13 @@ static void LCUCBackupSubmitBGTask(void){
         // 先估总量查空间：空间不足拷一半的残缺备份最危险（恢复会镜像删数据）
         [prog updateStage:LCUC_L(@"计算总量…") fraction:0 files:0 totalFiles:0
             bytes:0 totalBytes:0 current:nil eta:NO];
-        NSDictionary *excl=resumeCp[@"excl"]?:LCUCBackupCurrentExclusions();
-        if(excl)LCUC_LOG(@"backup exclusions cache=%d tmp=%d apps=%lu prefixes=%lu",
-            [excl[@"cache"] boolValue],[excl[@"tmp"] boolValue],
+        NSDictionary *excl=[resumeCp[@"excl"] isKindOfClass:NSDictionary.class]&&[resumeCp[@"excl"] count]?resumeCp[@"excl"]:LCUCBackupCurrentExclusions(); // 旧 checkpoint excl 空时用当前口径，保证本体旧签名不入包
+        if(excl&&!excl[@"sidestore"]){ // 旧 checkpoint 无 SideStore 开关：补当前口径，防旧签名本体入包
+            NSMutableDictionary *m=[excl mutableCopy];
+            m[@"sidestore"]=@(LCUCExcludeSideStoreOn()); excl=m;
+        }
+        if(excl)LCUC_LOG(@"backup exclusions cache=%d tmp=%d sidestore=%d apps=%lu prefixes=%lu",
+            [excl[@"cache"] boolValue],[excl[@"tmp"] boolValue],[excl[@"sidestore"] boolValue],
             (unsigned long)[excl[@"apps"] count],(unsigned long)[excl[@"prefixes"] count]);
         unsigned long long needFiles=0,needBytes=0;
         NSMutableDictionary *cats=[NSMutableDictionary dictionary];
@@ -5656,6 +6234,9 @@ static BOOL LCUCIsZipBackup(NSString *path){
             NSString *src=[folder stringByAppendingPathComponent:bName];
             if(![NSFileManager.defaultManager fileExistsAtPath:src])continue;
             NSUInteger errBefore=errors.count;
+            gLCUCRestoreSkipSideStore=LCUCBackupSkipSideStoreOnRestore(
+                [manifest[@"exclusions"] isKindOfClass:NSDictionary.class]
+                    ?manifest[@"exclusions"]:nil);
             LCUCBackupCopyTreeR(src,curByName[mapped],folder,bName,&files,&bytes,errors,nil,
                 ^(unsigned long long f,unsigned long long b,NSString *cur){
                 [prog updateStage:LCUC_L(@"恢复中")
@@ -5727,7 +6308,7 @@ static BOOL LCUCIsZipBackup(NSString *path){
     __weak typeof(self) ws=self;
     LCUCListVC *vc=[LCUCListVC new]; vc.title=LCUC_L(@"全量日志");
     vc.sections=@[
-      @{@"title":LCUC_L(@"全量日志"),@"desc":LCUC_L(@"含状态快照与全部记录，杀后台也保留"),@"rows":@[
+      @{@"title":LCUC_L(@"全量日志"),@"desc":LCUC_L(@"含状态快照与全部记录，杀后台也保留；超过 1MB 自动替换旧日志"),@"rows":@[
         @{@"icon":@"doc.text",@"color":UIColor.systemBlueColor,@"title":LCUC_L(@"查看"),
           @"chevron":@YES,@"action":^{ [ws showFullLogViewer]; }},
         @{@"icon":@"doc.on.doc",@"color":UIColor.systemGreenColor,@"title":LCUC_L(@"复制"),

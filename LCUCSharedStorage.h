@@ -103,20 +103,15 @@ static inline NSUserDefaults *UD(void) {
 }
 
 
-// 隐藏功能只在本次进程内有效：杀掉 LC 重进自动关闭、彩色备份入口消失，
-// 须连点版本号 5 次重新开启；旧版持久化值首次读时清除。切后台不杀保持。
-static BOOL gLCUCHiddenSessionOn = NO;
+// 隐藏功能持久化：开启后杀后台/重开 LC 仍保持，手动关闭才关；
+// 入口仍只在连点版本号 5 次的调试窗，不公开说明。
 static inline BOOL LCUCHiddenOn(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        if ([UD() objectForKey:@"LCUC.hiddenFeatures"]) {
-            [UD() removeObjectForKey:@"LCUC.hiddenFeatures"];
-            [UD() synchronize];
-        }
-    });
-    return gLCUCHiddenSessionOn;
+    return [UD() boolForKey:@"LCUC.hiddenFeatures"];
 }
-static inline void LCUCHiddenSetOn(BOOL on) { (void)LCUCHiddenOn(); gLCUCHiddenSessionOn = on; }
+static inline void LCUCHiddenSetOn(BOOL on) {
+    [UD() setBool:on forKey:@"LCUC.hiddenFeatures"];
+    [UD() synchronize];
+}
 
 // 跨进程共享文件：guest(LiveProcess) 里 lcSharedDefaults 可能为空、UD() 读不到本体设置，
 // guest 读不到本体设置就是这个原因。关键宠物设置/认领心跳走共享 plist 文件，

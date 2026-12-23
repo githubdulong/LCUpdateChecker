@@ -11,7 +11,7 @@ static NSString*R(NSString*p){return [NSString stringWithContentsOfFile:p encodi
 int main(){@autoreleasepool{
  CHECK([LCUCRemapGroup(@"OLDTEAM12.com.kdt.livecontainer.shared.3",@"NEWTEAM99") isEqual:@"NEWTEAM99.com.kdt.livecontainer.shared.3"],@"keychain group team remap");
  CHECK([LCUCRemapGroup(@"OLDTEAM12.com.SideStore.SideStore",@"NEWTEAM99") isEqual:@"NEWTEAM99.com.SideStore.SideStore"],@"sidestore group remap");
- CHECK(LCUCKeychainGroups(@"T").count==129,@"guest groups 0..127 + default");
+ CHECK(LCUCKeychainGroups(@"T").count==138,@"guest groups 0..127 + default + SideStore/LC groups");
  NSFileManager *fm=NSFileManager.defaultManager;
  NSString *base=[NSTemporaryDirectory() stringByAppendingPathComponent:@"lcuc-backup-sim"];
  [fm removeItemAtPath:base error:nil];
@@ -35,7 +35,7 @@ int main(){@autoreleasepool{
    @[LCUCBackupGroupRootName(@"group.com.SideStore.SideStore"),oldGrp]];
  unsigned long long f=0,b=0; NSMutableArray *e=[NSMutableArray array];
  for(NSArray*r in oldRoots)LCUCBackupCopyTree(r[1],[bk stringByAppendingPathComponent:r[0]],bk,&f,&b,e,nil);
- CHECK(e.count==0&&f==8,@"backup files=8 no errors");
+ CHECK(e.count==0&&f==7,@"backup files=7 (self dylib old-signed not backed up) no errors");
  CHECK([fm fileExistsAtPath:[bk stringByAppendingPathComponent:@"AppGroup-SideStore/SideStore/account.json"]],@"stable group name");
  // 删 LC 重装：新容器，AppGroup UUID 全变，只装了插件
  NSString *newDocs=[base stringByAppendingPathComponent:@"new/Documents"];
@@ -62,6 +62,7 @@ int main(){@autoreleasepool{
  CHECK([R([newGrp stringByAppendingPathComponent:@"SideStore/account.json"]) isEqual:@"account"],@"account restored to NEW group uuid");
  CHECK([R([newGrp stringByAppendingPathComponent:@"LiveContainer/Applications/Shared.app/Info.plist"]) isEqual:@"sharedapp"],@"shared app restored");
  CHECK(![fm fileExistsAtPath:[newDocs stringByAppendingPathComponent:@"Applications/Junk.app"]],@"junk mirrored away");
+ CHECK([R([newDocs stringByAppendingPathComponent:@"Tweaks/LCUpdateChecker.dylib"]) isEqual:@"fresh-plugin"],@"current signed plugin survives restore+mirror");
  BOOL isDir=NO; CHECK([fm fileExistsAtPath:[newDocs stringByAppendingPathComponent:@"EmptyDir"] isDirectory:&isDir]&&isDir,@"empty dir kept");
  struct stat st; CHECK(lstat([newDocs stringByAppendingPathComponent:@"tmp"].fileSystemRepresentation,&st)==0&&S_ISLNK(st.st_mode),@"symlink kept");
  // 旧版 UUID 命名备份也能映射
@@ -81,7 +82,7 @@ int main(){@autoreleasepool{
  [fm createDirectoryAtPath:innerBk withIntermediateDirectories:YES attributes:nil error:nil];
  f=0;b=0;[e removeAllObjects];
  LCUCBackupCopyTree(oldDocs,[innerBk stringByAppendingPathComponent:@"Documents"],innerBk,&f,&b,e,nil);
- CHECK(e.count==0&&f==4,@"backup inside Documents via symlink alias: no recursion, files=4");
+ CHECK(e.count==0&&f==3,@"backup inside Documents via symlink alias: no recursion, files=3 (self dylib excluded)");
  CHECK(![fm fileExistsAtPath:[innerBk stringByAppendingPathComponent:@"Documents/LiveContainerBackup-inner"]],
        @"backup dir not copied into itself");
  // 恢复源就在 Documents 内：镜像删除绝不能删备份本身
@@ -250,7 +251,7 @@ int main(){@autoreleasepool{
  LCUCBackupCopyTreeR([failBase stringByAppendingPathComponent:@"src4/Documents"],
    roDst,nil,@"Documents",&f,&b,e,sk,nil);
  chmod(roDst.fileSystemRepresentation,0755);
- CHECK(e.count==0&&sk.count==1&&[sk.firstObject[@"stage"] length]>0,@"read-only destination skipped with stage, backup continues");
+ CHECK(e.count==0&&sk.count==0,@"read-only destination chmod-retry writes, backup continues");
  CHECK(LCUCBackupIsTransient(@"Library/Caches/x.bin",EACCES)&&
        !LCUCBackupIsTransient(@"Documents/Data/chat.db",EACCES)&&
        !LCUCBackupIsTransient(@"Library/Caches/x.bin",ENOSPC),
@@ -452,6 +453,14 @@ int main(){@autoreleasepool{
   for(LCUCZipEntry *e in zr.entries)allCRC=allCRC&&[zr verifyEntryCRC:e progress:nil];
   CHECK(allCRC,@"resumed zip CRC all ok, half entry truncated");
  }
+ // 只读目录恢复（MinisManual/docs 0555 errno13 回归）
+ { NSString *ro=[base stringByAppendingPathComponent:@"ro/docs"]; W([ro stringByAppendingPathComponent:@"a.md"],@"old");
+   chmod(ro.fileSystemRepresentation,0555);
+   NSString *srcF=[base stringByAppendingPathComponent:@"ro-src.md"]; W(srcF,@"newdoc");
+   NSString *st=nil; int er=0;
+   BOOL ok=LCUCBackupChunkCopy(srcF,[ro stringByAppendingPathComponent:@".lcuc-tmp-x"],nil,&st,&er);
+   CHECK(ok,@"readonly dir chunk copy retries after chmod");
+   chmod(ro.fileSystemRepresentation,0755); }
  NSLog(@"backup sim %@",fails?@"FAIL":@"ALL PASS");
  return fails?1:0;
 }}

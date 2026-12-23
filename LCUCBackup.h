@@ -109,11 +109,40 @@ static BOOL LCUCBackupCacheTmpExcluded(NSString *rootName, NSString *rel, NSDict
     }
     return NO;
 }
+// 插件本体 dylib（Tweaks/LCUpdateChecker*.dylib）：备份里那份带备份时
+// 安装的旧签名，恢复覆盖当前已签名本体后签名对不上、插件加载不了。
+// 口径：新备份不入包（CurrentExclusions 恒加 prefix），恢复一律跳过
+// 包内旧本体、镜像删除也不许删当前本体——本体保留当前签名版本。
+// rel 可为根内相对（Tweaks/...）或带根名（Documents/Tweaks/...）。
+static BOOL LCUCBackupIsSelfDylibRel(NSString *rel) {
+    NSArray *parts = [rel componentsSeparatedByString:@"/"];
+    if (parts.count < 2) return NO;
+    NSString *name = parts.lastObject;
+    return [parts[parts.count - 2] isEqual:@"Tweaks"] &&
+           [name hasPrefix:@"LCUpdateChecker"] &&
+           [name.lowercaseString hasSuffix:@".dylib"];
+}
 // rel 是根内相对路径（根本身 rel=@""）。prefix 形如 Documents/Applications/X.app，
 // 等于或位于其下排除；兄弟同前缀名（X.app2）不误排。
+// SideStore 本体（任意层级 SideStore.app）：包里那份带备份时旧签名，
+// 恢复覆盖当前已签名本体后签名对不上（用户反馈）。只排本体，数据容器/
+// 账户/钥匙串不排。备份由 excl[@"sidestore"] 开关控制（默认开）；
+// 恢复旧包（manifest 无 sidestore 键）一律跳过不覆盖、镜像不删当前本体，
+// 新包显式关开关（sidestore=@NO）才按用户选择恢复。
+static BOOL LCUCBackupIsSideStoreAppRel(NSString *rel) {
+    for (NSString *c in [rel componentsSeparatedByString:@"/"])
+        if ([c caseInsensitiveCompare:@"SideStore.app"] == NSOrderedSame) return YES;
+    return NO;
+}
+static BOOL LCUCBackupSkipSideStoreOnRestore(NSDictionary *excl) {
+    id v = [excl isKindOfClass:NSDictionary.class] ? excl[@"sidestore"] : nil;
+    return !([v respondsToSelector:@selector(boolValue)] && ![v boolValue] && v != nil);
+}
 static BOOL LCUCBackupIsExcluded(NSString *rootName, NSString *rel, NSDictionary *excl) {
     if (![excl isKindOfClass:NSDictionary.class] || !excl.count) return NO;
     rel = rel ?: @"";
+    if (LCUCBackupIsSelfDylibRel(rel)) return YES; // 本体旧签名不入新备份（校验旧包走 nil excl 不受影响）
+    if (LCUCExclFlag(excl, @"sidestore") && LCUCBackupIsSideStoreAppRel(rel)) return YES;
     if (LCUCBackupCacheTmpExcluded(rootName, rel, excl)) return YES;
     NSString *full = rel.length ? [NSString stringWithFormat:@"%@/%@", rootName ?: @"", rel]
                                 : (rootName ?: @"");
@@ -128,8 +157,10 @@ static BOOL LCUCBackupIsExcluded(NSString *rootName, NSString *rel, NSDictionary
 // mapping 缺该根时按同名兜底（宁可多保护，不误删）。
 static BOOL LCUCBackupRestoreProtected(NSString *mappedRoot, NSString *rel,
                                        NSDictionary *excl, NSDictionary *mapping) {
-    if (![excl isKindOfClass:NSDictionary.class] || !excl.count) return NO;
     rel = rel ?: @"";
+    if (LCUCBackupIsSelfDylibRel(rel)) return YES; // 当前本体不许镜像删（旧备份无此 excl 也保护）
+    if (LCUCBackupIsSideStoreAppRel(rel) && LCUCBackupSkipSideStoreOnRestore(excl)) return YES;
+    if (![excl isKindOfClass:NSDictionary.class] || !excl.count) return NO;
     if (LCUCBackupCacheTmpExcluded(mappedRoot, rel, excl)) return YES;
     for (id p in LCUCExclPrefixes(excl)) {
         if (![p isKindOfClass:NSString.class] || ![p length]) continue;
@@ -149,7 +180,6 @@ static BOOL LCUCBackupRestoreProtected(NSString *mappedRoot, NSString *rel,
 static BOOL LCUCBackupRestoreHasProtectedDescendant(NSString *mappedRoot, NSString *rel,
                                                     NSDictionary *excl, NSDictionary *mapping,
                                                     NSString *dstPath) {
-    if (![excl isKindOfClass:NSDictionary.class] || !excl.count) return NO;
     for (id p in LCUCExclPrefixes(excl)) { // prefix 祖先：纯路径判定，不扫盘
         if (![p isKindOfClass:NSString.class] || ![p length]) continue;
         NSRange slash = [p rangeOfString:@"/"];
@@ -161,8 +191,7 @@ static BOOL LCUCBackupRestoreHasProtectedDescendant(NSString *mappedRoot, NSStri
         if ([mapped isEqual:mappedRoot] && pRel.length &&
             (!rel.length || [pRel hasPrefix:[rel stringByAppendingString:@"/"]])) return YES;
     }
-    if (!LCUCExclFlag(excl, @"cache") && !LCUCExclFlag(excl, @"tmp")) return NO;
-    // cache/tmp 受保护节点靠名字，只能看目标子树里实际有没有；.app 内不排，剪枝不进。
+    // cache/tmp/插件本体受保护节点靠名字，只能看目标子树里实际有没有；.app 内不排，剪枝不进。
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray *stack = [NSMutableArray arrayWithObject:@[rel ?: @"", dstPath]];
     while (stack.count) {
@@ -219,6 +248,17 @@ static BOOL LCUCBackupIsCritical(NSString *rel) {
 static BOOL LCUCBackupIsOurTmp(NSString *name) {
     return [name hasPrefix:@".lcuc-tmp-"];
 }
+// 只读目录（如 MinisManual/docs 0555）挡恢复建临时文件 errno13：
+// 给父目录链补 owner 写权限后重试，原文件权限仍按包内 mode 落地。
+static void LCUCBackupMakeParentWritable(NSString *path){
+    NSString *dir=path.stringByDeletingLastPathComponent;
+    for(int i=0;i<32&&dir.length>1;i++){
+        struct stat st;
+        if(stat(dir.fileSystemRepresentation,&st)==0&&S_ISDIR(st.st_mode)&&!(st.st_mode&0200))
+            chmod(dir.fileSystemRepresentation,(st.st_mode&07777)|0700);
+        dir=dir.stringByDeletingLastPathComponent;
+    }
+}
 // 原子替换：先拷到同目录临时名再 rename 覆盖。拷贝中途失败/断电时旧文件
 // 还在（恢复时插件自身 dylib 也走这条，不会被拷一半毁掉）；rename 同卷原子。
 // 普通文件分块拷贝（1MB/块）报真实字节进度：整文件 copyItem 时大文件
@@ -232,6 +272,8 @@ static BOOL LCUCBackupChunkCopy(NSString *src, NSString *tmp,
     struct stat st;
     if (fstat(in, &st) != 0) { if (stageOut) *stageOut = @"fstat"; if (errOut) *errOut = errno; close(in); return NO; }
     int out = open(tmp.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (out < 0 && errno == EACCES) { LCUCBackupMakeParentWritable(tmp);
+        out = open(tmp.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600); }
     if (out < 0) { if (stageOut) *stageOut = @"create"; if (errOut) *errOut = errno; close(in); return NO; }
     BOOL ok = YES;
     unsigned long long copied = 0;
@@ -383,6 +425,9 @@ static void LCUCBackupRecordFail(NSMutableArray *errors, NSMutableArray *skipped
 // rel = 相对容器根的路径（Documents/…、Library/…），失败报告用它不露 UUID。
 // skipped 非 nil 时瞬时文件失败降级进 skipped（备份用）；nil 时一律致命（恢复用）。
 static NSSet *gLCUCBackupSkipNames = nil;
+// 文件夹恢复是否跳过包内 SideStore.app（旧签名）：默认跳，调用方按
+// manifest exclusions 设置（新包显式关开关才不跳）。
+static BOOL gLCUCRestoreSkipSideStore = YES;
 static void (^gLCUCBackupCheckpointBlock)(LCUCZipWriter*, unsigned long long,
     unsigned long long, NSMutableArray*) = nil;
 static BOOL LCUCBackupCopyTreeR(NSString *src, NSString *dst, NSString *exclude, NSString *rel,
@@ -391,6 +436,8 @@ static BOOL LCUCBackupCopyTreeR(NSString *src, NSString *dst, NSString *exclude,
                                 LCUCBackupProgress progress) {
     NSFileManager *fm = NSFileManager.defaultManager;
     if (LCUCBackupIsOurTmp(src.lastPathComponent)) return YES; // 自家临时文件不拷不计
+    if (LCUCBackupIsSelfDylibRel(rel)) return YES; // 旧签名本体不拷回，保留当前已签名本体
+    if (gLCUCRestoreSkipSideStore && LCUCBackupIsSideStoreAppRel(rel)) return YES;
     struct stat st;
     if (lstat(src.fileSystemRepresentation, &st) != 0) {
         int err = errno;
@@ -1007,6 +1054,12 @@ static void LCUCZipRestore(LCUCZipReader *r, NSDictionary *manifest,
         if ([relInRoot hasSuffix:@"/"]) relInRoot = [relInRoot substringToIndex:relInRoot.length - 1];
         if (!entrySetByRoot[mapped]) entrySetByRoot[mapped] = [NSMutableSet set];
         if (relInRoot.length) [entrySetByRoot[mapped] addObject:relInRoot];
+        // 包内本体是旧签名，跳过不覆盖当前已签名本体（entrySet 已记，镜像不删）
+        if (LCUCBackupIsSelfDylibRel(relInRoot)) continue;
+        if (LCUCBackupIsSideStoreAppRel(relInRoot) &&
+            LCUCBackupSkipSideStoreOnRestore(
+                [manifest[@"exclusions"] isKindOfClass:NSDictionary.class]
+                    ? manifest[@"exclusions"] : nil)) continue;
         NSString *dst = relInRoot.length
             ? [curByName[mapped] stringByAppendingPathComponent:relInRoot] : curByName[mapped];
         BOOL isDir = [e.name hasSuffix:@"/"];
@@ -1039,6 +1092,8 @@ static void LCUCZipRestore(LCUCZipReader *r, NSDictionary *manifest,
         NSString *tmp = [dst.stringByDeletingLastPathComponent stringByAppendingPathComponent:
             [NSString stringWithFormat:@".lcuc-tmp-%d-%lu", (int)getpid(), ++counter]];
         int out = open(tmp.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (out < 0 && errno == EACCES) { LCUCBackupMakeParentWritable(tmp);
+            out = open(tmp.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600); }
         if (out < 0) {
             [errors addObject:LCUCBackupErr(e.name, @"create", errno)];
             [rootsWithErrors addObject:mapped];

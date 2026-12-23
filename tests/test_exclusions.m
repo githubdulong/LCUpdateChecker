@@ -207,6 +207,88 @@ int main(){@autoreleasepool{
  CHECK([fm fileExistsAtPath:[odst stringByAppendingPathComponent:@"keep.txt"]]&&
        ![fm fileExistsAtPath:[odst stringByAppendingPathComponent:@"stale.txt"]],
        @"legacy MirrorDelete still mirrors");
+ // --- 插件本体旧签名：不入新备份、恢复不覆盖、镜像不删当前本体 ---
+ CHECK(LCUCBackupIsSelfDylibRel(@"Tweaks/LCUpdateChecker.dylib")&&
+       LCUCBackupIsSelfDylibRel(@"Documents/Tweaks/LCUpdateChecker-0.9.7.dylib")&&
+       !LCUCBackupIsSelfDylibRel(@"Tweaks/Other.dylib")&&
+       !LCUCBackupIsSelfDylibRel(@"Documents/LCUpdateChecker.dylib"),
+       @"self dylib predicate");
+ CHECK(LCUCBackupIsExcluded(@"Documents",@"Tweaks/LCUpdateChecker.dylib",excl)&&
+       !LCUCBackupIsExcluded(@"Documents",@"Tweaks/LCUpdateChecker.dylib",nil),
+       @"self dylib excluded from new backup, old validation counts it");
+ CHECK(LCUCBackupRestoreProtected(@"Documents",@"Tweaks/LCUpdateChecker.dylib",nil,nil),
+       @"self dylib mirror-protected even without excl");
+ NSString *ssrc=[base stringByAppendingPathComponent:@"ssrc/Documents"];
+ NSString *sdst=[base stringByAppendingPathComponent:@"sdst/Documents"];
+ W([ssrc stringByAppendingPathComponent:@"Tweaks/LCUpdateChecker.dylib"],11); // 旧签名
+ W([ssrc stringByAppendingPathComponent:@"keep.txt"],5);
+ W([sdst stringByAppendingPathComponent:@"Tweaks/LCUpdateChecker.dylib"],22); // 当前签名
+ unsigned long long sf=0,sb=0; NSMutableArray *se=[NSMutableArray array];
+ LCUCBackupCopyTreeR(ssrc,sdst,nil,@"Documents",&sf,&sb,se,nil,nil);
+ CHECK(R([sdst stringByAppendingPathComponent:@"Tweaks/LCUpdateChecker.dylib"]).length==22&&
+       [fm fileExistsAtPath:[sdst stringByAppendingPathComponent:@"keep.txt"]],
+       @"folder restore keeps current signed self dylib");
+ // 备份里没有 Tweaks 时镜像也不删当前本体
+ NSString *msrc=[base stringByAppendingPathComponent:@"msrc/Documents"];
+ W([msrc stringByAppendingPathComponent:@"keep.txt"],5);
+ LCUCBackupMirrorDeleteExcl(msrc,sdst,nil,@"Documents",nil,@{@"Documents":@"Documents"});
+ CHECK([fm fileExistsAtPath:[sdst stringByAppendingPathComponent:@"Tweaks/LCUpdateChecker.dylib"]],
+       @"mirror without Tweaks in backup keeps current self dylib");
+ // --- SideStore 本体排除：开关控制备份，旧包恢复跳过，镜像不删 ---
+ CHECK(LCUCBackupIsSideStoreAppRel(@"Applications/SideStore.app/Info.plist")&&
+       LCUCBackupIsSideStoreAppRel(@"LiveContainer/Applications/sidestore.app/x")&&
+       !LCUCBackupIsSideStoreAppRel(@"Applications/SideStoreHelper.app/x")&&
+       !LCUCBackupIsSideStoreAppRel(@"Data/Application/UUID/Documents/a"),
+       @"sidestore app predicate");
+ NSDictionary *ssOn=@{@"sidestore":@YES},*ssOff=@{@"sidestore":@NO};
+ CHECK(LCUCBackupIsExcluded(@"Documents",@"Applications/SideStore.app/Info.plist",ssOn)&&
+       !LCUCBackupIsExcluded(@"Documents",@"Applications/SideStore.app/Info.plist",ssOff)&&
+       !LCUCBackupIsExcluded(@"Documents",@"Applications/SideStore.app/Info.plist",nil),
+       @"sidestore excluded only when switch on (old validation counts it)");
+ CHECK(LCUCBackupSkipSideStoreOnRestore(nil)&&LCUCBackupSkipSideStoreOnRestore(@{})&&
+       LCUCBackupSkipSideStoreOnRestore(ssOn)&&!LCUCBackupSkipSideStoreOnRestore(ssOff),
+       @"restore skips sidestore unless explicitly off in manifest");
+ CHECK(LCUCBackupRestoreProtected(@"Documents",@"Applications/SideStore.app/Info.plist",nil,nil)&&
+       !LCUCBackupRestoreProtected(@"Documents",@"Applications/SideStore.app/Info.plist",ssOff,nil),
+       @"sidestore mirror-protected for old packages");
+ // 文件夹恢复旧包：不覆盖当前 SideStore 本体
+ NSString *qsrc=[base stringByAppendingPathComponent:@"qsrc/Documents"];
+ NSString *qdst=[base stringByAppendingPathComponent:@"qdst/Documents"];
+ W([qsrc stringByAppendingPathComponent:@"Applications/SideStore.app/Info.plist"],11);
+ W([qsrc stringByAppendingPathComponent:@"keep.txt"],5);
+ W([qdst stringByAppendingPathComponent:@"Applications/SideStore.app/Info.plist"],22);
+ gLCUCRestoreSkipSideStore=YES;
+ unsigned long long qf=0,qb=0; NSMutableArray *qe=[NSMutableArray array];
+ LCUCBackupCopyTreeR(qsrc,qdst,nil,@"Documents",&qf,&qb,qe,nil,nil);
+ CHECK(R([qdst stringByAppendingPathComponent:@"Applications/SideStore.app/Info.plist"]).length==22&&
+       [fm fileExistsAtPath:[qdst stringByAppendingPathComponent:@"keep.txt"]],
+       @"folder restore of old package keeps current SideStore");
+ // ZIP 旧包（manifest 无 sidestore 键）：恢复跳过 SideStore、镜像不删
+ NSString *zsrc=[base stringByAppendingPathComponent:@"zsrc"];
+ W([zsrc stringByAppendingPathComponent:@"Documents/Applications/SideStore.app/Info.plist"],11);
+ W([zsrc stringByAppendingPathComponent:@"Documents/keep.txt"],5);
+ NSString *zip2=[base stringByAppendingPathComponent:@"old.zip"];
+ LCUCZipWriter *zw2=[[LCUCZipWriter alloc] initWithPath:zip2];
+ unsigned long long zf2=0,zb2=0; NSMutableArray *sk2=[NSMutableArray array];
+ LCUCZipBackupTree(zw2,[zsrc stringByAppendingPathComponent:@"Documents"],@"Documents",
+                   zip2,&zf2,&zb2,sk2,nil,@{@"cache":@NO});
+ NSDictionary *man2=@{@"format":@"lcuc-lc-backup-1",@"created":@1,
+   @"roots":@[@"Documents"],@"files":@(zf2),@"bytes":@(zb2),@"errors":@0,
+   @"keychainItems":@0,@"exclusions":@{@"cache":@NO}};
+ [zw2 addData:[NSJSONSerialization dataWithJSONObject:man2 options:0 error:nil]
+        name:@"manifest.json" mode:0100600];
+ CHECK([zw2 finish]&&zf2==2,@"old zip with SideStore built");
+ NSString *zdst=[base stringByAppendingPathComponent:@"zdst"];
+ W([zdst stringByAppendingPathComponent:@"Documents/Applications/SideStore.app/Info.plist"],22);
+ W([zdst stringByAppendingPathComponent:@"Documents/stale.txt"],9);
+ LCUCZipReader *zr2=[LCUCZipReader readerWithPath:zip2];
+ unsigned long long rf2=0,rb2=0; NSMutableArray *re2=[NSMutableArray array],*rest2=[NSMutableArray array];
+ LCUCZipRestore(zr2,man2,@{@"Documents":[zdst stringByAppendingPathComponent:@"Documents"]},
+   @{@"Documents":@"Documents"},@{@"Documents":@1},zip2,&rf2,&rb2,re2,rest2,nil);
+ CHECK(R([zdst stringByAppendingPathComponent:@"Documents/Applications/SideStore.app/Info.plist"]).length==22&&
+       [fm fileExistsAtPath:[zdst stringByAppendingPathComponent:@"Documents/keep.txt"]]&&
+       ![fm fileExistsAtPath:[zdst stringByAppendingPathComponent:@"Documents/stale.txt"]],
+       @"zip restore of old package keeps current SideStore, mirrors stale");
  NSLog(@"exclusions sim %@",fails?@"FAIL":@"ALL PASS");
  return fails?1:0;
 }}

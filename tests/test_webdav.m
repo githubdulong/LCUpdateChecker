@@ -131,6 +131,21 @@ int main() { @autoreleasepool {
         @{@"name": @"SideStoreLiveContainerBackup-20261222-120000-a.zip", @"modified": @100, @"isDir": @NO},
         @{@"name": @"SideStoreLiveContainerBackup-20261222-120000-b.zip", @"modified": @100, @"isDir": @NO}]);
     CHECK([tie[0][@"name"] hasSuffix:@"-b.zip"], @"全同按名称降序");
+    NSArray *side = LCUCWebDAVSideloadEntries(@[
+        @{@"name": @"SideStoreInfoBackup-20261223-120000.json", @"modified": @1, @"isDir": @NO},
+        @{@"name": @"SideStoreInfoBackup-20261223-130000.json", @"modified": @2, @"isDir": @NO},
+        @{@"name": @"SideStoreInfo-pre-restore-20261223-140000.json", @"modified": @3, @"isDir": @NO},
+        @{@"name": @"SideStoreLiveContainerBackup-20261223-120000.zip", @"modified": @4, @"isDir": @NO},
+        @{@"name": @"SideStoreInfoBackup-dir.json", @"modified": @5, @"isDir": @YES}]);
+    CHECK(side.count == 2, @"账户备份只留 SideStoreInfoBackup json");
+    CHECK([side[0][@"name"] containsString:@"130000"], @"账户备份最新在前");
+
+    NSArray *all = LCUCWebDAVAllBackupEntries(@[
+        @{@"name": @"SideStoreLiveContainerBackup-20261223-120000.zip", @"modified": @9, @"isDir": @NO},
+        @{@"name": @"SideStoreInfoBackup-20261223-130000.json", @"modified": @1, @"isDir": @NO},
+        @{@"name": @"other-20261224-120000.zip", @"modified": @9, @"isDir": @NO}]);
+    CHECK(all.count == 2, @"校验合并本体与账户包");
+    CHECK([all[0][@"name"] hasSuffix:@".json"], @"校验取两类中最新一份");
 
     NSLog(@"test_webdav: %@", fails ? @"FAILED" : @"ALL PASS");
     return fails ? 1 : 0;

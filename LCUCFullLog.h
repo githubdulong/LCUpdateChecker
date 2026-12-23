@@ -4,7 +4,7 @@
 #import <Foundation/Foundation.h>
 
 // 单文件上限：超限轮转 full.log -> full.1.log（只保留这两份，最新完整记录必在其中）
-static inline unsigned long long LCUCFullLogCapBytes(void){ return 8ULL*1024*1024; }
+static inline unsigned long long LCUCFullLogCapBytes(void){ return 1ULL*1024*1024; }
 static inline BOOL LCUCFullLogShouldRotate(unsigned long long size, unsigned long long incoming){
     return size>0 && size+incoming>LCUCFullLogCapBytes();
 }
