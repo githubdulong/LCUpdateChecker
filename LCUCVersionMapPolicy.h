@@ -1,11 +1,11 @@
 #import <Foundation/Foundation.h>
 
-// 源版本 <-> IPA Info.plist 版本映射纯逻辑（0.9.11）：不依赖 UIKit，可离线测试。
-// iCTRL 类死循环：源/GitHub tag 是 1.98.16，IPA 内 CFBundleShortVersionString
-// 恒为 1.0.0，更新后已安装版本不变，插件每轮都再提示同一更新。
-// 插件下载/检查 IPA 时实测到不一致就记录映射 {src, plist, build}；之后同一
-// 源版本（或更低）且已安装 plist 版本/build 与记录一致 -> 判定已是该版，不再
-// 提示；源发更高版本、已安装 plist/build 变了 -> 仍提示（真更新不吞）。
+// 源版本 <-> IPA Info.plist 版本映射纯逻辑：不依赖 UIKit，可离线测试。
+// 两类不一致都要处理：iCTRL 类源 1.98.16 > 包内恒 1.0.0（不抑制会死循环
+// 重复提示）；Filza 类源 tag 3.8 < 包内恒 5.0.1（只比大小永远查不到更新）。
+// 插件下载/检查 IPA 实测到不一致就记录映射 {src, plist, build}；同一源版本
+// （或更低）且已装 plist/build 与记录一致 -> 已是该版不提示；源再升版 ->
+// 提示。无映射且源低于已装时用时间证据判定（见 LCUCVMUpdateDecision）。
 
 static inline NSString *LCUCVMSafeString(id v) {
     return [v isKindOfClass:NSString.class] ? v
@@ -68,13 +68,14 @@ static inline BOOL LCUCVMIsHashLikeVersion(NSString *v) {
     unichar c0 = [s characterAtIndex:0];
     return !(c0 >= '0' && c0 <= '9');
 }
-// 只在源版本高于 plist 版本时记录：plist 更高/相等不会死循环，不记。
-// hash 型源版本例外：实测包内 plist 后必须记录，否则每轮重复提醒。
+// 源版本与 plist 版本只要不一致就记录（两个方向都记，相等不记）：
+// 源更高防死循环重复提示，源更低（Filza 类）靠映射识别后续源升版。
+// hash 型源版本维持现状：实测包内 plist 后必须记录。
 static inline BOOL LCUCVMShouldRecord(NSString *srcVer, NSString *plistVer) {
     if (!LCUCVMSafeString(srcVer).length || !LCUCVMSafeString(plistVer).length)
         return NO;
     if (LCUCVMIsHashLikeVersion(srcVer)) return YES;
-    return LCUCVMCompareVersions(srcVer, plistVer) == NSOrderedDescending;
+    return LCUCVMCompareVersions(srcVer, plistVer) != NSOrderedSame;
 }
 // 判定抑制：源版本未超过记录、已安装 plist 与记录一致、build 未变（任一未知
 // 不作差异证据）。源再升版 / plist 变了 / build 变了 -> NO，照常提示。
@@ -108,6 +109,9 @@ static inline BOOL LCUCVMShouldStore(NSDictionary *old, NSString *srcVer,
     if (![old isKindOfClass:NSDictionary.class]) return YES;
     NSString *oldSrc = LCUCVMSafeString(old[@"src"]);
     if (!oldSrc.length) return YES;
+    // 已装 plist 体系变了（换包/真升版）：旧映射作废，新实测覆盖
+    if (LCUCVMCompareVersions(plistVer, LCUCVMSafeString(old[@"plist"]) ?: @"")
+            != NSOrderedSame) return YES;
     if (LCUCVMIsHashLikeVersion(srcVer) || LCUCVMIsHashLikeVersion(oldSrc)) {
         // hash 映射：同 hash 同 plist/build 不重写；hash 变了覆盖为最新实测
         if ([srcVer caseInsensitiveCompare:oldSrc] != NSOrderedSame) return YES;
@@ -148,4 +152,123 @@ static inline BOOL LCUCVMPendingConfirmed(NSDictionary *pending,
         return YES;
     if (preBuild.length && ib.length && ![preBuild isEqualToString:ib]) return YES;
     return NO;
+}
+
+// 主版本号（剥 v 前缀取首段数字）；非数字开头/hash 型返回 -1（未知）。
+static inline NSInteger LCUCVMMajorVersion(NSString *v) {
+    NSString *s = [LCUCVMSafeString(v) stringByTrimmingCharactersInSet:
+                   NSCharacterSet.whitespaceCharacterSet] ?: @"";
+    if ([s hasPrefix:@"v"] || [s hasPrefix:@"V"]) s = [s substringFromIndex:1];
+    if (!s.length) return -1;
+    unichar c0 = [s characterAtIndex:0];
+    if (!(c0 >= '0' && c0 <= '9')) return -1;
+    NSScanner *sc = [NSScanner scannerWithString:s];
+    NSInteger major = -1;
+    return [sc scanInteger:&major] ? major : -1;
+}
+// 源与已装同主版本号：同一套版本体系的信号（玻璃助手 1.5.2 vs 1.5.6），
+// 源更低多半是源滞后；主版本不同（Filza 3.8 vs 5.0.1）才是真两套版本号。
+static inline BOOL LCUCVMSameMajorVersion(NSString *a, NSString *b) {
+    NSInteger ma = LCUCVMMajorVersion(a), mb = LCUCVMMajorVersion(b);
+    return ma >= 0 && ma == mb;
+}
+// 是否进低源判定：源严格低于已装才进；相等/更高走主路径（相等不提示、
+// 不记基线，也不写「源低于包内」日志）。hash 型不可比，仍进低源判定
+// 由映射认同/不同 hash。
+static inline BOOL LCUCVMShouldEnterLowSource(NSString *srcVer, NSString *installedVer) {
+    if (!LCUCVMSafeString(srcVer).length || !LCUCVMSafeString(installedVer).length)
+        return NO;
+    if (LCUCVMIsHashLikeVersion(srcVer)) return YES;
+    return LCUCVMCompareVersions(srcVer, installedVer) == NSOrderedAscending;
+}
+// 基线静默前进是否可写：只前进不后退（源须高于旧基线 src），绝不覆盖
+// 实测映射（base 非 YES 的旧记录），相等版本不记。
+static inline BOOL LCUCVMShouldAdvanceBaseline(NSDictionary *old, NSString *srcVer,
+                                               NSString *plistVer) {
+    if (!LCUCVMShouldRecord(srcVer, plistVer)) return NO;
+    if (LCUCVMIsHashLikeVersion(srcVer)) return NO;
+    if (![old isKindOfClass:NSDictionary.class] || !old.count) return YES;
+    if (![old[@"base"] boolValue]) return NO; // 实测映射不被基线覆盖
+    NSString *oldSrc = LCUCVMSafeString(old[@"src"]);
+    if (!oldSrc.length || LCUCVMIsHashLikeVersion(oldSrc)) return YES;
+    return LCUCVMCompareVersions(srcVer, oldSrc) == NSOrderedDescending;
+}
+
+// 源版本低于已装版本时的更新判定（Filza 类盲区，正常 App 源滞后防误报）：
+// 0 无更新 1 有更新 2 记基线映射不提示 3 无可靠证据无法判定
+// 4 源滞后追赶，静默前进基线不提示。
+// 有实测映射且已装 plist/build 与记录一致：源高于记录 src -> 有更新（同主
+// 版本也提示，实测证据优先），源不高于记录 -> 无更新。基线映射（entry
+// base=1，仅由时间证据推定、未实测包内）分两种：与已装同主版本号视为源
+// 滞后，基线升版/无映射时间证据都不提示、只静默前进基线（4）；主版本不
+// 同（真两套版本号）源再升版仍须发布时间晚于已装 mtime，否则视为源滞后
+// 追赶、只更新基线不提示。无映射且主版本不同：已装 mtime 早于发布时间
+// -> 已装必是旧构建，有更新；mtime 晚于发布时间 -> 已装当前版，记基线；
+// 无时间证据 -> 无法判定，不提示不记基线（防源滞后误报降级）。源不低于
+// 已装不走这里（相等在调用层挡住），hash 型维持原有提示/抑制口径。
+static inline NSInteger LCUCVMUpdateDecision(NSDictionary *entry, NSString *srcVer,
+                                             NSString *installedVer,
+                                             NSString *installedBuild,
+                                             NSTimeInterval installedMtime,
+                                             NSTimeInterval releaseTime) {
+    if (!LCUCVMSafeString(srcVer).length || !LCUCVMSafeString(installedVer).length)
+        return 3;
+    if (LCUCVMIsHashLikeVersion(srcVer)) {
+        // hash 型只认完全相同：有映射且 hash 变了 -> 有更新；同 hash -> 无；
+        // 无映射无法判定（首轮靠原有大小比较路径提示后下载记录）
+        NSString *recSrc = [entry isKindOfClass:NSDictionary.class]
+            ? LCUCVMSafeString(entry[@"src"]) : nil;
+        NSString *recPlist = [entry isKindOfClass:NSDictionary.class]
+            ? LCUCVMSafeString(entry[@"plist"]) : nil;
+        if (!recSrc.length || !recPlist.length ||
+            LCUCVMCompareVersions(installedVer, recPlist) != NSOrderedSame) return 3;
+        return [srcVer caseInsensitiveCompare:recSrc] == NSOrderedSame ? 0 : 1;
+    }
+    if (LCUCVMCompareVersions(srcVer, installedVer) != NSOrderedAscending) return 0;
+    NSString *recSrc = [entry isKindOfClass:NSDictionary.class]
+        ? LCUCVMSafeString(entry[@"src"]) : nil;
+    NSString *recPlist = [entry isKindOfClass:NSDictionary.class]
+        ? LCUCVMSafeString(entry[@"plist"]) : nil;
+    NSString *recBuild = [entry isKindOfClass:NSDictionary.class]
+        ? LCUCVMSafeString(entry[@"build"]) : nil;
+    BOOL entryMatches = recSrc.length && recPlist.length &&
+        !LCUCVMIsHashLikeVersion(recSrc) &&
+        LCUCVMCompareVersions(installedVer, recPlist) == NSOrderedSame &&
+        (!recBuild.length || !LCUCVMSafeString(installedBuild).length ||
+         [recBuild isEqualToString:LCUCVMSafeString(installedBuild)]);
+    if (entryMatches &&
+        LCUCVMCompareVersions(srcVer, recSrc) != NSOrderedDescending) return 0;
+    if (entryMatches && ![entry[@"base"] boolValue]) return 1;
+    if (LCUCVMSameMajorVersion(srcVer, installedVer)) {
+        // 同主版本源更低 = 源滞后：基线升版直接静默前进基线；无映射/
+        // 映射对不上时有时间证据（任一方向）也只前进基线，永不提示，
+        // 防 1.5.2 基线后源发 1.5.3（仍低于已装 1.5.6）误报降级。
+        if (entryMatches) return 4;
+        if (installedMtime > 0 && releaseTime > 0 && installedMtime != releaseTime)
+            return 4;
+        return 3;
+    }
+    // 无映射 / 基线映射源升版 / 映射与已装对不上：时间证据说了算
+    if (installedMtime > 0 && releaseTime > 0) {
+        if (installedMtime < releaseTime) return 1;
+        if (installedMtime > releaseTime) return 2;
+    }
+    return 3;
+}
+// 下载包内版本不高于已装时的映射放行：已有映射证明源/包内两套版本体系，
+// 目标源版本高于记录 src（hash 型认不同 hash）、包内与记录 plist 一致 ->
+// 是真更新，放行安装；无映射维持原拒绝口径（防错包/降级包）。
+static inline BOOL LCUCVMDownloadAllowedByMap(NSDictionary *entry, NSString *targetVer,
+                                               NSString *ipaVer, NSString *installedVer) {
+    if (![entry isKindOfClass:NSDictionary.class]) return NO;
+    NSString *recSrc = LCUCVMSafeString(entry[@"src"]);
+    NSString *recPlist = LCUCVMSafeString(entry[@"plist"]);
+    if (!recSrc.length || !recPlist.length || !LCUCVMSafeString(targetVer).length ||
+        !LCUCVMSafeString(ipaVer).length || !LCUCVMSafeString(installedVer).length)
+        return NO;
+    if (LCUCVMCompareVersions(ipaVer, recPlist) != NSOrderedSame) return NO;
+    if (LCUCVMCompareVersions(installedVer, recPlist) != NSOrderedSame) return NO;
+    if (LCUCVMIsHashLikeVersion(targetVer) || LCUCVMIsHashLikeVersion(recSrc))
+        return [targetVer caseInsensitiveCompare:recSrc] != NSOrderedSame;
+    return LCUCVMCompareVersions(targetVer, recSrc) == NSOrderedDescending;
 }

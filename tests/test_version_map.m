@@ -18,10 +18,10 @@ int main(void){@autoreleasepool{
  CHECK(!LCUCVMIsSuppressed(e,@"1.98.16",@"0.9.0",@"1"),"older plist prompts");
  CHECK(!LCUCVMIsSuppressed(e,@"1.98.16",@"1.0.0",@"2"),"build changed prompts");
  CHECK(!LCUCVMIsSuppressed(e,@"1.98.16",@"1.0.1",@"1"),"newer plist not suppressed by map");
- // 一致/plist 更高不记录
+ // 一致不记录；plist 更高（Filza 类）也要记录
  CHECK(!LCUCVMShouldRecord(@"1.0.0",@"1.0.0"),"equal no record");
  CHECK(!LCUCVMShouldRecord(@"v1.0.0",@"1.0.0"),"v equal no record");
- CHECK(!LCUCVMShouldRecord(@"1.0.0",@"1.0.1"),"plist higher no record");
+ CHECK(LCUCVMShouldRecord(@"1.0.0",@"1.0.1"),"plist higher records");
  CHECK(!LCUCVMShouldRecord(nil,@"1.0.0"),"nil src no record");
  CHECK(!LCUCVMShouldRecord(@"1.98.16",nil),"nil plist no record");
  CHECK(!LCUCVMShouldRecord(@"",@"1.0.0"),"empty src no record");
@@ -78,6 +78,88 @@ int main(void){@autoreleasepool{
  NSDictionary *numEntry=@{@"src":@"1.2.0",@"plist":@"1.0.0",@"build":@"1"};
  CHECK(!LCUCVMIsSuppressed(numEntry,@"1.3.0",@"1.0.0",@"1"),"real newer prompts");
  CHECK(LCUCVMIsSuppressed(numEntry,@"1.2.0",@"1.0.0",@"1"),"same numeric suppressed");
+ // ---- Filza 类：源 tag 3.8 < 包内恒 5.0.1 build 8 ----
+ CHECK(LCUCVMShouldRecord(@"3.8",@"5.0.1"),"filza mismatch records");
+ NSDictionary *fe=@{@"src":@"3.8",@"plist":@"5.0.1",@"build":@"8"};
+ CHECK(LCUCVMUpdateDecision(fe,@"3.9",@"5.0.1",@"8",0,0)==1,"filza mapped bump prompts");
+ CHECK(LCUCVMUpdateDecision(fe,@"3.8",@"5.0.1",@"8",0,0)==0,"filza same src no prompt");
+ CHECK(LCUCVMUpdateDecision(fe,@"3.7.3",@"5.0.1",@"8",0,0)==0,"filza lower src no prompt");
+ CHECK(LCUCVMIsSuppressed(fe,@"3.8",@"5.0.1",@"8"),"filza same suppressed");
+ CHECK(!LCUCVMIsSuppressed(fe,@"3.9",@"5.0.1",@"8"),"filza bump not suppressed");
+ CHECK(LCUCVMShouldStore(nil,@"3.8",@"5.0.1",@"8"),"filza store first");
+ CHECK(!LCUCVMShouldStore(fe,@"3.8",@"5.0.1",@"8"),"filza same no rewrite");
+ CHECK(LCUCVMShouldStore(fe,@"3.9",@"5.0.1",@"8"),"filza bump overwrites");
+ CHECK(!LCUCVMShouldStore(fe,@"3.7",@"5.0.1",@"8"),"filza lag keeps old");
+ // 无映射时间证据：mtime 早于 release -> 更新；晚于 -> 基线；无证据 -> 无法判定
+ CHECK(LCUCVMUpdateDecision(nil,@"3.8",@"5.0.1",@"8",1000,2000)==1,"filza mtime before release prompts");
+ CHECK(LCUCVMUpdateDecision(nil,@"3.8",@"5.0.1",@"8",3000,2000)==2,"filza mtime after release baseline");
+ CHECK(LCUCVMUpdateDecision(nil,@"3.8",@"5.0.1",@"8",0,2000)==3,"filza no mtime undecidable");
+ CHECK(LCUCVMUpdateDecision(nil,@"3.8",@"5.0.1",@"8",1000,0)==3,"filza no release time undecidable");
+ CHECK(LCUCVMUpdateDecision(nil,@"3.8",@"5.0.1",@"8",2000,2000)==3,"filza equal times undecidable");
+ // 基线映射：源升版仍须时间证据，源滞后追赶不误报
+ NSDictionary *fb=@{@"src":@"3.8",@"plist":@"5.0.1",@"build":@"8",@"base":@YES};
+ CHECK(LCUCVMUpdateDecision(fb,@"3.9",@"5.0.1",@"8",1000,2000)==1,"baseline bump after mtime prompts");
+ CHECK(LCUCVMUpdateDecision(fb,@"3.9",@"5.0.1",@"8",3000,2000)==2,"baseline lag catchup re-baseline no prompt");
+ CHECK(LCUCVMUpdateDecision(fb,@"3.9",@"5.0.1",@"8",0,0)==3,"baseline bump no time undecidable");
+ CHECK(LCUCVMUpdateDecision(fb,@"3.8",@"5.0.1",@"8",1000,2000)==0,"baseline same src no prompt");
+ // 映射与已装对不上（换包）：回落时间证据
+ CHECK(LCUCVMUpdateDecision(fe,@"3.9",@"5.0.2",@"9",1000,2000)==1,"stale map time prompts");
+ CHECK(LCUCVMUpdateDecision(fe,@"3.9",@"5.0.2",@"9",0,0)==3,"stale map no time undecidable");
+ // ---- 正常 App：同体系源高/相等/源低 ----
+ CHECK(LCUCVMUpdateDecision(nil,@"2.1",@"2.0",@"20",1000,2000)==0,"normal higher uses main path");
+ CHECK(LCUCVMUpdateDecision(nil,@"2.0",@"2.0",@"20",1000,2000)==0,"normal equal no prompt");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.9",@"2.0",@"20",3000,2000)==2,"normal lag baseline no prompt");
+ NSDictionary *nb=@{@"src":@"1.9",@"plist":@"2.0",@"build":@"20",@"base":@YES};
+ CHECK(LCUCVMUpdateDecision(nb,@"1.95",@"2.0",@"20",3000,2500)==2,"normal lag catchup no false downgrade");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.9",@"2.0",@"20",0,0)==3,"normal lag no evidence undecidable");
+ // ---- hash 类判定：同 hash 不提示、换 hash 提示、无映射无法判定 ----
+ CHECK(LCUCVMUpdateDecision(he,hash,@"1.0.6",@"6",0,0)==0,"hash same decision none");
+ CHECK(LCUCVMUpdateDecision(he,@"a559e7cc16c766d70fa6f715526c0123456789abcdef",@"1.0.6",@"6",0,0)==1,"hash changed decision update");
+ CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.6",@"6",1000,2000)==3,"hash no map undecidable");
+ // ---- iCTRL 类判定不回归：源高于已装走主路径，抑制口径不变 ----
+ CHECK(LCUCVMUpdateDecision(e,@"1.98.17",@"1.0.0",@"1",0,0)==0,"ictrl higher uses main path");
+ // ---- 下载映射放行：三类真更新放行，无映射/同源拒绝 ----
+ CHECK(LCUCVMDownloadAllowedByMap(fe,@"3.9",@"5.0.1",@"5.0.1"),"filza download allowed");
+ CHECK(!LCUCVMDownloadAllowedByMap(fe,@"3.8",@"5.0.1",@"5.0.1"),"filza same download rejected");
+ CHECK(!LCUCVMDownloadAllowedByMap(nil,@"3.9",@"5.0.1",@"5.0.1"),"no map download rejected");
+ CHECK(LCUCVMDownloadAllowedByMap(e,@"1.98.17",@"1.0.0",@"1.0.0"),"ictrl download allowed");
+ CHECK(!LCUCVMDownloadAllowedByMap(e,@"1.98.16",@"1.0.0",@"1.0.0"),"ictrl same download rejected");
+ CHECK(LCUCVMDownloadAllowedByMap(he,@"a559e7cc16c766d70fa6f715526c0123456789abcdef",@"1.0.6",@"1.0.6"),"hash download allowed");
+ CHECK(!LCUCVMDownloadAllowedByMap(he,hash,@"1.0.6",@"1.0.6"),"hash same download rejected");
+ CHECK(!LCUCVMDownloadAllowedByMap(fe,@"3.9",@"5.0.2",@"5.0.1"),"plist mismatch download rejected");
+ // ---- 毛病1：相等不进低源判定（不提示、不记基线、不写低源日志）----
+ CHECK(!LCUCVMShouldEnterLowSource(@"1.0.19",@"1.0.19"),"equal does not enter low source");
+ CHECK(!LCUCVMShouldEnterLowSource(@"v1.0.19",@"1.0.19"),"v equal does not enter low source");
+ CHECK(!LCUCVMShouldEnterLowSource(@"5.0.1",@"5.0.1"),"filza source equal does not enter");
+ CHECK(LCUCVMShouldEnterLowSource(@"3.8",@"5.0.1"),"strictly lower enters low source");
+ CHECK(!LCUCVMShouldEnterLowSource(@"2.1",@"2.0"),"higher does not enter low source");
+ CHECK(LCUCVMShouldEnterLowSource(hash,@"1.0.6"),"hash still enters low source");
+ CHECK(LCUCVMUpdateDecision(fe,@"5.0.1",@"5.0.1",@"8",1000,2000)==0,"equal decision none");
+ CHECK(!LCUCVMShouldRecord(@"1.0.19",@"1.0.19"),"equal records no baseline");
+ // ---- 毛病2：同主版本源滞后基线不误报，异主版本/实测映射照常提示 ----
+ CHECK(LCUCVMSameMajorVersion(@"1.5.2",@"1.5.6"),"same major detected");
+ CHECK(LCUCVMSameMajorVersion(@"v1.5.3",@"1.5.6"),"v same major detected");
+ CHECK(!LCUCVMSameMajorVersion(@"3.8",@"5.0.1"),"different major detected");
+ NSDictionary *gb=@{@"src":@"1.5.2",@"plist":@"1.5.6",@"build":@"156",@"base":@YES};
+ CHECK(LCUCVMUpdateDecision(gb,@"1.5.3",@"1.5.6",@"156",1000,2000)==4,"same-major baseline bump lag no prompt");
+ CHECK(LCUCVMUpdateDecision(gb,@"1.5.3",@"1.5.6",@"156",0,0)==4,"same-major baseline bump no time lag");
+ CHECK(LCUCVMUpdateDecision(gb,@"1.5.2",@"1.5.6",@"156",1000,2000)==0,"same-major baseline same no prompt");
+ CHECK(LCUCVMUpdateDecision(gb,@"1.5.1",@"1.5.6",@"156",1000,2000)==0,"same-major baseline lower no prompt");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.5.3",@"1.5.6",@"156",1000,2000)==4,"same-major no map time evidence lag");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.5.3",@"1.5.6",@"156",3000,2000)==4,"same-major no map installed later lag");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.5.3",@"1.5.6",@"156",0,0)==3,"same-major no map no evidence undecidable");
+ CHECK(LCUCVMUpdateDecision(fb,@"v3.9",@"5.0.1",@"8",1000,2000)==1,"diff-major baseline bump prompts");
+ NSDictionary *ge=@{@"src":@"1.5.2",@"plist":@"1.5.6",@"build":@"156"};
+ CHECK(LCUCVMUpdateDecision(ge,@"1.5.3",@"1.5.6",@"156",0,0)==1,"same-major verified bump prompts");
+ CHECK(LCUCVMUpdateDecision(ge,@"1.5.2",@"1.5.6",@"156",0,0)==0,"same-major verified same no prompt");
+ // 基线静默前进守卫：只前进、不覆盖实测、相等不记
+ CHECK(LCUCVMShouldAdvanceBaseline(gb,@"1.5.3",@"1.5.6"),"baseline advance forward");
+ CHECK(!LCUCVMShouldAdvanceBaseline(gb,@"1.5.2",@"1.5.6"),"baseline advance equal rejected");
+ CHECK(!LCUCVMShouldAdvanceBaseline(gb,@"1.5.1",@"1.5.6"),"baseline advance backward rejected");
+ CHECK(!LCUCVMShouldAdvanceBaseline(ge,@"1.5.3",@"1.5.6"),"baseline never overwrites verified");
+ CHECK(LCUCVMShouldAdvanceBaseline(nil,@"1.5.3",@"1.5.6"),"baseline advance first record");
+ CHECK(!LCUCVMShouldAdvanceBaseline(nil,@"1.5.6",@"1.5.6"),"baseline advance equal version rejected");
+ CHECK(!LCUCVMShouldAdvanceBaseline(gb,hash,@"1.5.6"),"baseline advance hash rejected");
  printf("version_map: %d passed, %d failed\n",pass,fail);
  return fail?1:0;
 }}

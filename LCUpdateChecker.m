@@ -37,7 +37,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.25"
+#define LCUC_VERSION @"0.9.26"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -988,6 +988,98 @@ static NSString *LCUCFullLogExportText(BOOL redacted){
     return redacted?LCUCFullLogRedact(o):o;
 }
 
+
+// 发布时间解析：GitHub published_at ISO8601 / 源 versions date（ISO 或时间戳）
+static NSTimeInterval ParseReleaseTime(id v){
+    if([v isKindOfClass:NSNumber.class]){
+        double t=[v doubleValue]; return t>1e12?t/1000.0:t;
+    }
+    NSString *str=SafeString(v); if(!str.length)return 0;
+    if([str doubleValue]>1e9 && [str rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"-/:TZ"]].location==NSNotFound){
+        double t=[str doubleValue]; return t>1e12?t/1000.0:t;
+    }
+    static NSArray *fmts; static dispatch_once_t once;
+    dispatch_once(&once,^{fmts=@[@"yyyy-MM-dd'T'HH:mm:ssZZZZZ",@"yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ",
+        @"yyyy-MM-dd HH:mm:ss",@"yyyy-MM-dd"];});
+    for(NSString *f in fmts){
+        NSDateFormatter *df=[NSDateFormatter new];
+        df.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        df.timeZone=[NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+        df.dateFormat=f;
+        NSDate *d=[df dateFromString:str];
+        if(d)return d.timeIntervalSince1970;
+    }
+    return 0;
+}
+// 基线映射：时间证据推定已装当前源版本（未实测包内，base=1 标记，
+// 后续源升版仍须时间证据放行，防源滞后追赶误报降级）
+static void RecordVersionMapBaseline(NSString *bid,NSString *srcVer,NSString *plistVer,NSString *build){
+    if(!bid.length||!LCUCVMShouldRecord(srcVer,plistVer))return;
+    @synchronized(NSNumber.class){
+        NSMutableDictionary *map=[SafeDict(LCUCDetectValue(kVersionMap)) mutableCopy];
+        NSDictionary *old=SafeDict(map[bid]);
+        if(old.count&&![old[@"base"] boolValue]&&
+           LCUCVMCompareVersions(plistVer,SafeString(old[@"plist"])?:@"")==NSOrderedSame)
+            return; // 已有实测映射，不被基线覆盖
+        if(!LCUCVMShouldStore(old,srcVer,plistVer,build)&&old.count)return;
+        map[bid]=@{@"src":srcVer,@"plist":plistVer,@"build":build?:@"",@"base":@YES};
+        LCUCDetectSet(kVersionMap,map); [UD() synchronize];
+    }
+    LCUC_LOG(@"version map baseline recorded: %@ src %@ -> plist %@ build %@",
+             bid,srcVer,plistVer,build?:@"?");
+}
+// 源滞后基线静默前进：只前进不后退、绝不覆盖实测映射（纯逻辑守卫）。
+static void AdvanceVersionMapBaseline(NSString *bid,NSString *srcVer,NSString *plistVer,NSString *build){
+    if(!bid.length)return;
+    @synchronized(NSNumber.class){
+        NSMutableDictionary *map=[SafeDict(LCUCDetectValue(kVersionMap)) mutableCopy];
+        NSDictionary *old=SafeDict(map[bid]);
+        if(!LCUCVMShouldAdvanceBaseline(old,srcVer,plistVer))return;
+        map[bid]=@{@"src":srcVer,@"plist":plistVer,@"build":build?:@"",@"base":@YES};
+        LCUCDetectSet(kVersionMap,map); [UD() synchronize];
+    }
+    LCUC_LOG(@"version map baseline advanced (source lag): %@ src %@ -> plist %@ build %@",
+             bid,srcVer,plistVer,build?:@"?");
+}
+// 源版本低于已装时的统一判定入口（源/GitHub/后台三渠道一致）：
+// 返回 YES 才出更新；基线记录与判定原因在此统一落 Diag/日志。
+// 相等/更高不进这里（调用层已挡，入口再守一层防日志误导）。
+static BOOL LowSourceHasUpdate(NSDictionary *local,NSString *srcVer,
+                               NSTimeInterval releaseTime,NSString *channel,BOOL diag){
+    if(!LCUCVMShouldEnterLowSource(srcVer,local[@"version"]))return NO;
+    NSString *bid=local[@"bundleId"];
+    NSDictionary *entry=SafeDict(SafeDict(LCUCDetectValue(kVersionMap))[bid]);
+    NSTimeInterval mtime=[local[@"mtime"] doubleValue];
+    NSInteger dec=LCUCVMUpdateDecision(entry,srcVer,local[@"version"],local[@"build"],
+                                       mtime,releaseTime);
+    NSString *msg=nil;
+    if(dec==1){
+        BOOL byMap=entry.count&&![entry[@"base"] boolValue]&&
+            LCUCVMCompareVersions(srcVer,SafeString(entry[@"src"])?:@"")==NSOrderedDescending;
+        msg=[NSString stringWithFormat:LCUC_L(@"%@ %@ 源版本 %@ 低于包内 %@，%@判定有更新"),
+            channel,local[@"name"],srcVer,local[@"version"],
+            byMap?LCUC_L(@"版本映射（源高于记录）"):LCUC_L(@"时间证据（已装早于发布时间）")];
+    }else if(dec==2){
+        RecordVersionMapBaseline(bid,srcVer,local[@"version"],local[@"build"]);
+        msg=[NSString stringWithFormat:LCUC_L(@"%@ %@ 源版本 %@ 低于包内 %@，已装晚于发布时间，记基线映射不提示"),
+            channel,local[@"name"],srcVer,local[@"version"]];
+    }else if(dec==4){
+        AdvanceVersionMapBaseline(bid,srcVer,local[@"version"],local[@"build"]);
+        msg=[NSString stringWithFormat:LCUC_L(@"%@ %@ 源版本 %@ 低于包内 %@，源滞后追赶，更新基线不提示"),
+            channel,local[@"name"],srcVer,local[@"version"]];
+    }else if(dec==3&&(entry.count||releaseTime>0)){
+        msg=[NSString stringWithFormat:LCUC_L(@"%@ %@ 源版本 %@ 低于包内 %@，无可靠时间证据无法判定，不提示"),
+            channel,local[@"name"],srcVer,local[@"version"]];
+    }else if(dec==0&&entry.count&&
+             LCUCVMCompareVersions(srcVer,local[@"version"])==NSOrderedAscending){
+        msg=[NSString stringWithFormat:LCUC_L(@"%@ %@ 源版本 %@ 低于包内 %@，版本映射判定已是该版，不提示"),
+            channel,local[@"name"],srcVer,local[@"version"]];
+    }
+    if(msg){ if(diag)Diag(@"%@",msg); else LCUC_LOG(@"%@",msg); }
+    return dec==1;
+}
+
 static NSDictionary *LatestVersionEntry(NSArray *vers,NSDictionary *app){
     NSDictionary *best=nil; NSString *bestVer=nil;
     for(id v0 in vers){ if(![v0 isKindOfClass:NSDictionary.class])continue;
@@ -1043,11 +1135,15 @@ static void CheckSourceMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                         NSString *old=gSourceLatest[local[@"bundleId"]];
                         if(!old||CompareVersions(newVer,old)==NSOrderedDescending)gSourceLatest[local[@"bundleId"]]=newVer; }
                     if(IsAppIgnored(local[@"bundleId"]))continue; // App 忽略全渠道过滤
-                    if(CompareVersions(newVer,local[@"version"])!=NSOrderedDescending)continue;
                     if(IsIgnoredVersion(ignored,local[@"bundleId"],newVer)){
                         Diag(LCUC_L(@"  忽略 %@ %@（已忽略此版本，不再提醒）"),local[@"name"],newVer);continue;}
-                    if(IsVersionMappedSuppressed(local[@"bundleId"],newVer,local[@"version"],local[@"build"])){
-                        Diag(LCUC_L(@"  版本映射 %@ 源内%@ 对应已安装 plist %@，判定已是该版，不再提示"),local[@"name"],newVer,local[@"version"]);continue;}
+                    if(CompareVersions(newVer,local[@"version"])==NSOrderedDescending){
+                        if(IsVersionMappedSuppressed(local[@"bundleId"],newVer,local[@"version"],local[@"build"])){
+                            Diag(LCUC_L(@"  版本映射 %@ 源内%@ 对应已安装 plist %@，判定已是该版，不再提示"),local[@"name"],newVer,local[@"version"]);continue;}
+                    }else if(LCUCVMShouldEnterLowSource(newVer,local[@"version"])){
+                        if(!LowSourceHasUpdate(local,newVer,
+                            ParseReleaseTime(latest[@"date"]?:app[@"date"]),LCUC_L(@"源"),YES))continue;
+                    }else continue; // 源与已装相等：不提示、不进低源判定
                     LCUCUpdate *up=[LCUCUpdate new];
                     up.bundleId=local[@"bundleId"]; up.appName=local[@"name"]; up.localVersion=local[@"version"];
                     up.latestVersion=newVer; up.sourceName=srcName; up.sourceURL=urlStr; up.kind=0;
@@ -1544,9 +1640,13 @@ static void CheckGitHubMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                         if(tag&&CompareVersions(tag,local[@"version"])==NSOrderedDescending
                            &&IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"]))
                             Diag(LCUC_L(@"GitHub %@ tag %@ 对应已安装 plist %@（版本映射），判定已是该版，不再提示"),local[@"name"],tag,local[@"version"]);
-                        if(tag&&CompareVersions(tag,local[@"version"])==NSOrderedDescending
-                           &&!IsIgnoredVersion(ignored,bid,tag)
-                           &&!IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])){
+                        BOOL ghHasUpdate=tag&&!IsIgnoredVersion(ignored,bid,tag)&&
+                            (CompareVersions(tag,local[@"version"])==NSOrderedDescending
+                                ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])
+                                : (LCUCVMShouldEnterLowSource(tag,local[@"version"]) &&
+                                   LowSourceHasUpdate(local,tag,ParseReleaseTime(rel[@"published_at"]),
+                                                     @"GitHub",YES)));
+                        if(ghHasUpdate){
                             LCUCUpdate *up=[LCUCUpdate new];
                             up.bundleId=bid; up.appName=local[@"name"]; up.localVersion=local[@"version"];
                             up.latestVersion=tag; up.kind=1; up.sourceName=[@"GitHub " stringByAppendingString:repo];
@@ -1649,7 +1749,7 @@ static void CheckGitHubMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                     NSInteger sc=[entry[@"score"] integerValue];
                     [verified addObject:@{@"repo":SafeStringOr(item[@"full_name"],@""),@"stars":[item[@"stargazers_count"] isKindOfClass:NSNumber.class]?item[@"stargazers_count"]:@0,
                         @"desc":SafeStringOr(item[@"description"],@""),@"language":SafeStringOr(item[@"language"],@""),
-                        @"latestTag":SafeStringOr(rel[@"tag_name"],@""),@"score":entry[@"score"]?:@0,@"assetKind":assetKind?:@"",@"assetKindCode":kindCode?:@"",
+                        @"latestTag":SafeStringOr(rel[@"tag_name"],@""),@"publishedAt":SafeStringOr(rel[@"published_at"],@""),@"score":entry[@"score"]?:@0,@"assetKind":assetKind?:@"",@"assetKindCode":kindCode?:@"",
                         @"downloadURL":dlURL?:@"",@"confidence":sc>=100?LCUC_L(@"高"):(sc>=75?LCUC_L(@"中"):LCUC_L(@"低"))}];
                     Diag(LCUC_L(@"GitHub 候选 %@ -> %@ ★%@ %@ %@（待逐个确认）"),local[@"name"],SafeString(item[@"full_name"]),item[@"stargazers_count"],SafeString(rel[@"tag_name"]),assetKind);
                 }
@@ -1669,9 +1769,13 @@ static void CheckGitHubMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                         b[bid]=top[@"repo"]; LCUCDetectSet(kBindings,b);
                         Diag(LCUC_L(@"GitHub %@ 高置信自动绑定 %@（评分%ld，领先%ld）"),local[@"name"],top[@"repo"],(long)topScore,(long)(topScore-secondScore));
                         NSString *tag=SafeString(top[@"latestTag"]);
-                        if(tag.length&&CompareVersions(tag,local[@"version"])==NSOrderedDescending
-                           &&!IsIgnoredVersion(ignored,bid,tag)
-                           &&!IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])){
+                        BOOL abHasUpdate=tag.length&&!IsIgnoredVersion(ignored,bid,tag)&&
+                            (CompareVersions(tag,local[@"version"])==NSOrderedDescending
+                                ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])
+                                : (LCUCVMShouldEnterLowSource(tag,local[@"version"]) &&
+                                   LowSourceHasUpdate(local,tag,ParseReleaseTime(top[@"publishedAt"]),
+                                                     @"GitHub",YES)));
+                        if(abHasUpdate){
                             LCUCUpdate *up=[LCUCUpdate new];
                             up.bundleId=bid; up.appName=local[@"name"]; up.localVersion=local[@"version"];
                             up.latestVersion=tag; up.kind=1; up.sourceName=[@"GitHub " stringByAppendingString:top[@"repo"]];
@@ -2629,6 +2733,15 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
     NSString *ipaVer=SafeString(info[@"CFBundleShortVersionString"])?:SafeString(info[@"CFBundleVersion"]);
     NSString *installedVer=LiveLocalVersion(self.update);
     NSInteger dlDecision=LCUCDownloadVersionDecision(ipaVer,self.update.latestVersion,installedVer);
+    if(dlDecision==1&&LCUCVMDownloadAllowedByMap(
+        SafeDict(SafeDict(LCUCDetectValue(kVersionMap))[self.update.bundleId]),
+        self.update.latestVersion,ipaVer,installedVer)){
+        // 映射证明两套版本体系且源版本已升版（Filza/iCTRL/hash 类包内恒定）：
+        // 包内等于已装是真更新，放行安装，装后 pending 映射确认更新记录
+        LCUC_LOG(@"ipa version map allowed: pkg %@ installed %@ target %@",
+                 ipaVer,installedVer,self.update.latestVersion);
+        dlDecision=0;
+    }
     if(dlDecision!=0){
         LCUC_LOG(@"ipa version rejected: pkg %@ installed %@ target %@",
                  ipaVer?:@"(解析失败)",installedVer,self.update.latestVersion);
@@ -8218,10 +8331,14 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
                         if(!old||CompareVersions(newVer,old)==NSOrderedDescending)
                             srcLatest[local[@"bundleId"]]=newVer;
                     }
-                    if(CompareVersions(newVer,local[@"version"])!=NSOrderedDescending)continue;
                     if(IsIgnoredVersion(ignored,local[@"bundleId"],newVer))continue;
-                    if(IsVersionMappedSuppressed(local[@"bundleId"],newVer,local[@"version"],local[@"build"])){
-                        LCUC_LOG(@"bg version map suppressed %@ src %@ installed plist %@",local[@"name"],newVer,local[@"version"]);continue;}
+                    if(CompareVersions(newVer,local[@"version"])==NSOrderedDescending){
+                        if(IsVersionMappedSuppressed(local[@"bundleId"],newVer,local[@"version"],local[@"build"])){
+                            LCUC_LOG(@"bg version map suppressed %@ src %@ installed plist %@",local[@"name"],newVer,local[@"version"]);continue;}
+                    }else if(LCUCVMShouldEnterLowSource(newVer,local[@"version"])){
+                        if(!LowSourceHasUpdate(local,newVer,
+                            ParseReleaseTime(latest[@"date"]?:app[@"date"]),@"bg source",NO))continue;
+                    }else continue; // 源与已装相等：不提示、不进低源判定
                     LCUCUpdate *up=[LCUCUpdate new];
                     up.bundleId=local[@"bundleId"]; up.appName=local[@"name"];
                     up.localVersion=local[@"version"]; up.latestVersion=newVer;
@@ -8271,9 +8388,13 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
                     NSString *old=ghLatest[bid];
                     if(!old||CompareVersions(tag,old)==NSOrderedDescending)ghLatest[bid]=tag;
                 }
-                if(tag&&CompareVersions(tag,local[@"version"])==NSOrderedDescending
-                   &&!IsIgnoredVersion(ignored,bid,tag)
-                   &&!IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])){
+                BOOL bgHasUpdate=tag&&!IsIgnoredVersion(ignored,bid,tag)&&
+                    (CompareVersions(tag,local[@"version"])==NSOrderedDescending
+                        ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])
+                        : (LCUCVMShouldEnterLowSource(tag,local[@"version"]) &&
+                           LowSourceHasUpdate(local,tag,ParseReleaseTime(rel[@"published_at"]),
+                                             @"bg github",NO)));
+                if(bgHasUpdate){
                     LCUCUpdate *up=[LCUCUpdate new];
                     up.bundleId=bid; up.appName=local[@"name"]; up.localVersion=local[@"version"];
                     up.latestVersion=tag; up.kind=1; up.origin=0;
