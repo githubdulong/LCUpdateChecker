@@ -151,6 +151,27 @@ static BOOL LCUCBackupIsExcluded(NSString *rootName, NSString *rel, NSDictionary
             ([full isEqual:p] || [full hasPrefix:[p stringByAppendingString:@"/"]])) return YES;
     return NO;
 }
+// 已删除 App 残留（孤儿数据容器）判定：宁可多备不可误删，只排能确证的。
+// 全部条件同时成立才算孤儿，任一不确定保留：
+// 1) 扫描可靠（现存 App 全部读出标识且至少一个；有 .app 读不出标识=不可靠）；
+// 2) 位于非共享数据目录（Shared/Data 等共享容器永不排，扩展/群组可能共用）；
+// 3) LCContainerInfo.plist 可解析且 appIdentifier 非空（无标识无法确证归属）；
+// 4) appIdentifier 不在现存 App 标识集（原始 bid 与 CFBundleIdentifier 都算）；
+// 5) 容器 UUID 未被任何现存 App 的 LCDataUUID/containers 引用；
+// 6) 非 SideStore/LiveContainer 自身标识（账户/证书/共享数据永不排）。
+// .app 本体、Library/Preferences、Tweaks、AppGroup 共享内容不在此口径内。
+static BOOL LCUCBackupIsOrphanDataContainer(NSString *appIdentifier, NSString *uuid,
+                                            NSSet *installedIds, NSSet *referencedUUIDs,
+                                            BOOL scanReliable, BOOL sharedPath) {
+    if (!scanReliable || sharedPath) return NO;
+    if (![appIdentifier isKindOfClass:NSString.class] || !appIdentifier.length) return NO;
+    if (![uuid isKindOfClass:NSString.class] || !uuid.length) return NO;
+    NSString *low = appIdentifier.lowercaseString;
+    if ([low containsString:@"sidestore"] || [low containsString:@"livecontainer"]) return NO;
+    if ([installedIds containsObject:appIdentifier]) return NO;
+    if ([referencedUUIDs containsObject:uuid]) return NO;
+    return YES;
+}
 // 恢复镜像保护：备份时排除的，恢复时目标里现有的不许镜像删（没备进来
 // 不等于该删）。prefix 的根名经 mapping（备份根->当前根）映射后与
 // mappedRoot 一致、且 rel 在 prefix 相对部分之下即保护；cache/tmp 同口径。

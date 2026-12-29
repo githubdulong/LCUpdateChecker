@@ -289,6 +289,40 @@ int main(){@autoreleasepool{
        [fm fileExistsAtPath:[zdst stringByAppendingPathComponent:@"Documents/keep.txt"]]&&
        ![fm fileExistsAtPath:[zdst stringByAppendingPathComponent:@"Documents/stale.txt"]],
        @"zip restore of old package keeps current SideStore, mirrors stale");
+ // --- 已删除 App 残留孤儿判定矩阵：不确定一律保留 ---
+ NSSet *inst=[NSSet setWithObjects:@"com.example.keep",@"com.example.keep.cf",nil];
+ NSSet *refs=[NSSet setWithObjects:@"UUID-REF",nil];
+ CHECK(LCUCBackupIsOrphanDataContainer(@"com.example.deleted",@"UUID-DEL",inst,refs,YES,NO),
+       @"orphan: deleted app container excluded");
+ CHECK(!LCUCBackupIsOrphanDataContainer(@"com.example.keep",@"UUID-K",inst,refs,YES,NO),
+       @"orphan: installed app data kept");
+ CHECK(!LCUCBackupIsOrphanDataContainer(@"com.example.keep.cf",@"UUID-K2",inst,refs,YES,NO),
+       @"orphan: installed CFBundleIdentifier data kept");
+ CHECK(!LCUCBackupIsOrphanDataContainer(@"com.example.deleted",@"UUID-REF",inst,refs,YES,NO),
+       @"orphan: UUID referenced by installed app kept");
+ CHECK(!LCUCBackupIsOrphanDataContainer(@"com.example.deleted",@"UUID-S",inst,refs,YES,YES),
+       @"orphan: shared container kept");
+ CHECK(!LCUCBackupIsOrphanDataContainer(@"com.SideStore.SideStore",@"UUID-SS",inst,refs,YES,NO)&&
+       !LCUCBackupIsOrphanDataContainer(@"com.kdt.livecontainer",@"UUID-LC",inst,refs,YES,NO),
+       @"orphan: SideStore/LiveContainer kept (account/cert/shared)");
+ CHECK(!LCUCBackupIsOrphanDataContainer(@"",@"UUID-NOID",inst,refs,YES,NO)&&
+       !LCUCBackupIsOrphanDataContainer(nil,@"UUID-NOID2",inst,refs,YES,NO)&&
+       !LCUCBackupIsOrphanDataContainer(@"com.example.deleted",@"",inst,refs,YES,NO),
+       @"orphan: missing identifier/uuid kept");
+ CHECK(!LCUCBackupIsOrphanDataContainer(@"com.example.deleted",@"UUID-DEL",inst,refs,NO,NO),
+       @"orphan: unreliable scan keeps everything");
+ // 孤儿 prefix 走现有排除/恢复保护通道：备份不入包、恢复不镜像删现有残留
+ NSDictionary *orphanExcl=@{@"prefixes":@[@"Documents/Data/Application/UUID-DEL"],
+   @"orphans":@[@{@"bundleId":@"com.example.deleted",
+                  @"prefix":@"Documents/Data/Application/UUID-DEL"}]};
+ CHECK(LCUCBackupIsExcluded(@"Documents",@"Data/Application/UUID-DEL/Documents/chat.db",orphanExcl)&&
+       !LCUCBackupIsExcluded(@"Documents",@"Data/Application/UUID-KEEP/Documents/chat.db",orphanExcl)&&
+       !LCUCBackupIsExcluded(@"Documents",@"Tweaks/LCUpdateChecker.plist",orphanExcl)&&
+       !LCUCBackupIsExcluded(@"Library",@"Preferences/com.example.deleted.plist",orphanExcl),
+       @"orphan prefix excludes only that container, plugin/prefs kept");
+ CHECK(LCUCBackupRestoreProtected(@"Documents",@"Data/Application/UUID-DEL/Documents/chat.db",
+       orphanExcl,@{@"Documents":@"Documents"}),
+       @"orphan restore mirror-protected");
  NSLog(@"exclusions sim %@",fails?@"FAIL":@"ALL PASS");
  return fails?1:0;
 }}

@@ -1044,6 +1044,7 @@ static inline NSDictionary *LCUCEnTable(void){
         @"已排除 %lu 项":@"%lu excluded",
         @"已配置":@"Configured",
         @"按 App 排除（本体+数据）":@"Exclude by app (app + data)",
+        @"已删除 App 残留数据 %lu 项":@"%lu deleted-app data leftover(s)",
         @"排除项":@"Exclusions",
         @"服务器地址":@"Server URL",
         @"未排除":@"None",

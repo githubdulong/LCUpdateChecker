@@ -115,7 +115,10 @@ int main(void){@autoreleasepool{
  // ---- hash 类判定：同 hash 不提示、换 hash 提示、无映射无法判定 ----
  CHECK(LCUCVMUpdateDecision(he,hash,@"1.0.6",@"6",0,0)==0,"hash same decision none");
  CHECK(LCUCVMUpdateDecision(he,@"a559e7cc16c766d70fa6f715526c0123456789abcdef",@"1.0.6",@"6",0,0)==1,"hash changed decision update");
- CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.6",@"6",1000,2000)==3,"hash no map undecidable");
+ CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.6",@"6",1000,2000)==1,"hash no map newer release prompts");
+ CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.9",@"5",3000,2000)==2,"hash no map older release baseline");
+ CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.6",@"6",0,0)==3,"hash no map no time undecidable");
+ CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.6",@"6",2000,2000)==3,"hash equal times undecidable");
  // ---- iCTRL 类判定不回归：源高于已装走主路径，抑制口径不变 ----
  CHECK(LCUCVMUpdateDecision(e,@"1.98.17",@"1.0.0",@"1",0,0)==0,"ictrl higher uses main path");
  // ---- 下载映射放行：三类真更新放行，无映射/同源拒绝 ----
@@ -160,6 +163,45 @@ int main(void){@autoreleasepool{
  CHECK(LCUCVMShouldAdvanceBaseline(nil,@"1.5.3",@"1.5.6"),"baseline advance first record");
  CHECK(!LCUCVMShouldAdvanceBaseline(nil,@"1.5.6",@"1.5.6"),"baseline advance equal version rejected");
  CHECK(!LCUCVMShouldAdvanceBaseline(gb,hash,@"1.5.6"),"baseline advance hash rejected");
+
+ // ---- ryP0 混排回归：正式版 v1.0.9 与旧 Actions hash 混排重复提示 ----
+ NSString *ffHash=@"ff3aa2a66a032d2e7e26528b16dde3ed03d8a2a9";
+ CHECK(LCUCVMCompareVersions(ffHash,@"1.0.9")==NSOrderedAscending,"old hash below formal installed");
+ CHECK(LCUCVMCompareVersions(@"1.0.9",ffHash)==NSOrderedDescending,"formal above hash");
+ CHECK(LCUCVMCompareVersions(@"47f7efabd25cb9346eeb606c38c5dc859b184fd3",@"1.0.9")==NSOrderedAscending,"digit-leading hash below formal");
+ CHECK(LCUCVMCompareVersions(@"v1.0.9",@"1.0.9")==NSOrderedSame,"formal compare unchanged");
+ NSArray *mixed=@[
+  @{@"version":@"v1.0.9",@"date":@"2026-12-28T17:03:33Z",@"buildVersion":@"5",@"downloadURL":@"https://example.com/109.ipa"},
+  @{@"version":@"47f7efabd25cb9346eeb606c38c5dc859b184fd3",@"date":@"2026-12-28T16:43:05Z",@"buildVersion":@"5",@"downloadURL":@"https://example.com/a.ipa"},
+  @{@"version":ffHash,@"date":@"2026-12-27T15:55:48Z",@"buildVersion":@"1",@"downloadURL":@"https://example.com/ff.ipa"},
+  @{@"version":@"v1.0.8",@"date":@"2026-12-28T06:36:44Z",@"buildVersion":@"5",@"downloadURL":@"https://example.com/108.ipa"}];
+ CHECK([LCUCVMSelectLatestEntry(mixed)[@"version"] isEqualToString:@"v1.0.9"],"mixed list selects formal by date not ff hash");
+ // hash-only 列表按日期选最新，不取字典序最大
+ NSArray *hashOnly=@[
+  @{@"version":@"47f7efabd25cb9346eeb606c38c5dc859b184fd3",@"date":@"2026-12-28T16:43:05Z",@"downloadURL":@"https://example.com/a.ipa"},
+  @{@"version":ffHash,@"date":@"2026-12-27T15:55:48Z",@"downloadURL":@"https://example.com/ff.ipa"}];
+ CHECK([LCUCVMSelectLatestEntry(hashOnly)[@"version"] hasPrefix:@"47f7"],"hash-only selects newest date");
+ // 无日期：正式版最高胜出，hash 不参与；纯 hash 取首条
+ NSArray *undated=@[@{@"version":ffHash},@{@"version":@"1.0.8"},@{@"version":@"v1.0.9"}];
+ CHECK([LCUCVMSelectLatestEntry(undated)[@"version"] isEqualToString:@"v1.0.9"],"undated formal highest wins");
+ NSArray *undatedHash=@[@{@"version":@"47f7efabd25cb9346eeb606c38c5dc859b184fd3"},@{@"version":ffHash}];
+ CHECK([LCUCVMSelectLatestEntry(undatedHash)[@"version"] hasPrefix:@"47f7"],"undated hash-only first entry");
+ // 同日正式版优先于 hash；新 hash 日期晚于正式版则选 hash（nightly 通道保留）
+ NSArray *sameDay=@[
+  @{@"version":ffHash,@"date":@"2026-12-28T17:03:33Z",@"downloadURL":@"https://example.com/ff.ipa"},
+  @{@"version":@"v1.0.9",@"date":@"2026-12-28T17:03:33Z",@"downloadURL":@"https://example.com/109.ipa"}];
+ CHECK([LCUCVMSelectLatestEntry(sameDay)[@"version"] isEqualToString:@"v1.0.9"],"same date formal wins");
+ NSArray *nightly=@[
+  @{@"version":@"47f7efabd25cb9346eeb606c38c5dc859b184fd3",@"date":@"2026-12-29T10:00:00Z",@"downloadURL":@"https://example.com/a.ipa"},
+  @{@"version":@"v1.0.9",@"date":@"2026-12-28T17:03:33Z",@"downloadURL":@"https://example.com/109.ipa"}];
+ CHECK([LCUCVMSelectLatestEntry(nightly)[@"version"] hasPrefix:@"47f7"],"newer hash nightly selected");
+ // 旧 hash 即使被选中：已装晚于其发布时间记基线不提示，同 hash 抑制
+ CHECK(LCUCVMUpdateDecision(nil,ffHash,@"1.0.9",@"5",3000,2000)==2,"old ff hash baseline no prompt");
+ NSDictionary *ffb=@{@"src":ffHash,@"plist":@"1.0.9",@"build":@"5",@"base":@YES};
+ CHECK(LCUCVMIsSuppressed(ffb,ffHash,@"1.0.9",@"5"),"ff baseline suppressed");
+ CHECK(LCUCVMUpdateDecision(ffb,ffHash,@"1.0.9",@"5",3000,2000)==0,"ff baseline decision none");
+ CHECK(LCUCVMSelectLatestEntry(@[])==nil,"empty versions nil");
+ CHECK(LCUCVMSelectLatestEntry(nil)==nil,"nil versions nil");
  printf("version_map: %d passed, %d failed\n",pass,fail);
  return fail?1:0;
 }}

@@ -11,8 +11,15 @@ static inline NSString *LCUCVMSafeString(id v) {
     return [v isKindOfClass:NSString.class] ? v
          : ([v isKindOfClass:NSNumber.class] ? [v stringValue] : nil);
 }
+static inline BOOL LCUCVMIsHashLikeVersion(NSString *v);
 // 核心段数字比较（剥 v 前缀、+build、-预发布后缀只作同核心时预发布更低）。
 static inline NSComparisonResult LCUCVMCompareVersions(NSString *a, NSString *b) {
+    // hash 型与正式版本号不可比：hash 恒低于正式版，绝不靠字典序/首段数字
+    // 压过正式版（ryP0 混排 v1.0.9 与旧 Actions hash ff3aa...，旧逻辑把
+    // ff 选成最新、又判得比已装 1.0.9 高，每轮重复提示）。hash 之间维持
+    // 字符串比较仅作同类兜底，选最新靠日期（LCUCVMSelectLatestEntry）。
+    BOOL ha = LCUCVMIsHashLikeVersion(a), hb = LCUCVMIsHashLikeVersion(b);
+    if (ha != hb) return ha ? NSOrderedAscending : NSOrderedDescending;
     NSString *sa = [LCUCVMSafeString(a) stringByTrimmingCharactersInSet:
                     NSCharacterSet.whitespaceCharacterSet] ?: @"";
     NSString *sb = [LCUCVMSafeString(b) stringByTrimmingCharactersInSet:
@@ -220,9 +227,17 @@ static inline NSInteger LCUCVMUpdateDecision(NSDictionary *entry, NSString *srcV
             ? LCUCVMSafeString(entry[@"src"]) : nil;
         NSString *recPlist = [entry isKindOfClass:NSDictionary.class]
             ? LCUCVMSafeString(entry[@"plist"]) : nil;
-        if (!recSrc.length || !recPlist.length ||
-            LCUCVMCompareVersions(installedVer, recPlist) != NSOrderedSame) return 3;
-        return [srcVer caseInsensitiveCompare:recSrc] == NSOrderedSame ? 0 : 1;
+        if (recSrc.length && recPlist.length &&
+            LCUCVMCompareVersions(installedVer, recPlist) == NSOrderedSame)
+            return [srcVer caseInsensitiveCompare:recSrc] == NSOrderedSame ? 0 : 1;
+        // 无映射/映射对不上：时间证据判定。hash 发布时间晚于已装 -> 新构建
+        // 提示一次（下载装后记映射，同 hash 不再提示）；早于已装 -> 已装
+        // 更新，记基线不提示（防旧 hash 被误选后重复提示）；无证据不判定。
+        if (installedMtime > 0 && releaseTime > 0) {
+            if (installedMtime < releaseTime) return 1;
+            if (installedMtime > releaseTime) return 2;
+        }
+        return 3;
     }
     if (LCUCVMCompareVersions(srcVer, installedVer) != NSOrderedAscending) return 0;
     NSString *recSrc = [entry isKindOfClass:NSDictionary.class]
@@ -271,4 +286,62 @@ static inline BOOL LCUCVMDownloadAllowedByMap(NSDictionary *entry, NSString *tar
     if (LCUCVMIsHashLikeVersion(targetVer) || LCUCVMIsHashLikeVersion(recSrc))
         return [targetVer caseInsensitiveCompare:recSrc] != NSOrderedSame;
     return LCUCVMCompareVersions(targetVer, recSrc) == NSOrderedDescending;
+}
+
+// 源 versions 列表选最新条目：AltStore 口径列表按时间新->旧，条目带 date。
+// 旧逻辑对全部条目取 CompareVersions 最大值，正式版与 hash 混排时字典序
+// 最大的旧 hash（ff3aa...）压过 v1.0.9 被选成最新。有日期按日期选最新
+// （同日正式版优先、再比数字大小、再优先有下载地址）；无日期正式版取
+// 数字最高（hash 不参与），只有 hash 时取列表首条（源序即新->旧）。
+static inline NSString *LCUCVMEntryDateKey(NSDictionary *e) {
+    NSString *d = LCUCVMSafeString(e[@"date"]);
+    if (d.length < 10) return nil;
+    for (NSUInteger i = 0; i < 10; i++) {
+        unichar c = [d characterAtIndex:i];
+        if (i == 4 || i == 7) { if (c != '-') return nil; }
+        else if (c < '0' || c > '9') return nil;
+    }
+    return d.length > 19 ? [d substringToIndex:19] : d;
+}
+static inline NSDictionary *LCUCVMSelectLatestEntry(NSArray *vers) {
+    NSDictionary *best = nil; NSString *bestDate = nil;
+    BOOL anyDate = NO;
+    for (id v0 in vers ?: @[]) {
+        if (![v0 isKindOfClass:NSDictionary.class]) continue;
+        if (!LCUCVMSafeString(((NSDictionary *)v0)[@"version"]).length) continue;
+        if (LCUCVMEntryDateKey(v0)) { anyDate = YES; break; }
+    }
+    for (id v0 in vers ?: @[]) {
+        if (![v0 isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *v = v0;
+        NSString *ver = LCUCVMSafeString(v[@"version"]);
+        if (!ver.length) continue;
+        if (!best) { best = v; bestDate = LCUCVMEntryDateKey(v); continue; }
+        NSString *bestVer = LCUCVMSafeString(best[@"version"]);
+        if (anyDate) {
+            NSString *date = LCUCVMEntryDateKey(v);
+            NSComparisonResult dc = [date ?: @"" compare:bestDate ?: @""];
+            if (dc == NSOrderedDescending) { best = v; bestDate = date; continue; }
+            if (dc == NSOrderedAscending) continue;
+            // 同日：正式版优先于 hash，数字大者优先，有下载地址优先
+            BOOL h = LCUCVMIsHashLikeVersion(ver), bh = LCUCVMIsHashLikeVersion(bestVer);
+            if (h != bh) { if (!h) { best = v; bestDate = date; } continue; }
+            if (!h) {
+                NSComparisonResult c = LCUCVMCompareVersions(ver, bestVer);
+                if (c == NSOrderedDescending) { best = v; bestDate = date; continue; }
+                if (c == NSOrderedAscending) continue;
+            }
+            if (!LCUCVMSafeString(best[@"downloadURL"]).length &&
+                LCUCVMSafeString(v[@"downloadURL"]).length) { best = v; bestDate = date; }
+        } else {
+            BOOL h = LCUCVMIsHashLikeVersion(ver), bh = LCUCVMIsHashLikeVersion(bestVer);
+            if (h && bh) continue; // 纯 hash 无日期：保留首条（源序最新）
+            if (h != bh) { if (!h) best = v; continue; }
+            NSComparisonResult c = LCUCVMCompareVersions(ver, bestVer);
+            if (c == NSOrderedDescending ||
+                (c == NSOrderedSame && !LCUCVMSafeString(best[@"downloadURL"]).length &&
+                 LCUCVMSafeString(v[@"downloadURL"]).length)) best = v;
+        }
+    }
+    return best;
 }

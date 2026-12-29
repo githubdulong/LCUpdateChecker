@@ -37,7 +37,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.26"
+#define LCUC_VERSION @"0.9.27"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -421,6 +421,11 @@ static NSArray<NSString*> *VersionPrereleaseIds(NSString *s){
     return nil;
 }
 static NSComparisonResult CompareVersions(NSString *a,NSString *b){ // a vs b，预发布低于正式版
+    // hash 型恒低于正式版（与 LCUCVMCompareVersions 同口径）：旧逻辑 hash
+    // 无数字段走字符串比较，ff3aa... 比已装 1.0.9 还高，每轮重复提示；
+    // hash 是否真更新走 LowSourceHasUpdate 的映射/时间证据判定。
+    BOOL ha=LCUCVMIsHashLikeVersion(a),hb=LCUCVMIsHashLikeVersion(b);
+    if(ha!=hb)return ha?NSOrderedAscending:NSOrderedDescending;
     NSArray *x=VersionParts(a),*y=VersionParts(b);
     if(!x.count||!y.count)return [SafeStringOr(a,@"") compare:SafeStringOr(b,@"")];
     for(NSUInteger i=0;i<MAX(x.count,y.count);i++){
@@ -1081,15 +1086,9 @@ static BOOL LowSourceHasUpdate(NSDictionary *local,NSString *srcVer,
 }
 
 static NSDictionary *LatestVersionEntry(NSArray *vers,NSDictionary *app){
-    NSDictionary *best=nil; NSString *bestVer=nil;
-    for(id v0 in vers){ if(![v0 isKindOfClass:NSDictionary.class])continue;
-        NSString *ver=SafeString(((NSDictionary*)v0)[@"version"]);
-        if(!ver)continue;
-        NSComparisonResult cmp=bestVer?CompareVersions(ver,bestVer):NSOrderedDescending;
-        // 同版本优先有下载地址的条目，防选中无 downloadURL 的同版记录
-        if(cmp==NSOrderedDescending||
-           (cmp==NSOrderedSame&&!SafeString(best[@"downloadURL"]).length&&
-            SafeString(((NSDictionary*)v0)[@"downloadURL"]).length)){best=v0;bestVer=ver;} }
+    // 选最新走纯逻辑：有日期按日期（正式版/hash 混排不靠字典序选旧 hash），
+    // 无日期正式版取数字最高、纯 hash 取首条。源/本地/后台三渠道共用。
+    NSDictionary *best=LCUCVMSelectLatestEntry(vers);
     if(best)return best;
     return SafeString(app[@"version"])?app:nil;
 }
@@ -4003,9 +4002,14 @@ static NSArray *LCUCExcludedBundleIds(void){
     id v=[UD() objectForKey:@"LCUC.backupExcludeApps"];
     return [v isKindOfClass:NSArray.class]?v:@[];
 }
-static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,dataConfirmed}]
+// 扫描现存 App + 数据容器，一次出 entries 与孤儿残留清单（判定见
+// LCUCBackupIsOrphanDataContainer：不确定一律保留，宁可多备不可误删）。
+static NSDictionary *LCUCBackupScanApps(void){
     NSFileManager *fm=NSFileManager.defaultManager;
     NSArray *roots=LCUCBackupRoots();
+    NSMutableArray *containers=[NSMutableArray array];
+    NSMutableSet *installedIds=[NSMutableSet set],*referencedUUIDs=[NSMutableSet set];
+    BOOL scanReliable=YES;
     // 先扫数据容器：appIdentifier/UUID -> prefix+path
     NSMutableDictionary *dataByBid=[NSMutableDictionary dictionary];
     NSMutableDictionary *dataByUUID=[NSMutableDictionary dictionary];
@@ -4021,10 +4025,14 @@ static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,da
                 BOOL isDir=NO; if(![fm fileExistsAtPath:path isDirectory:&isDir]||!isDir)continue;
                 NSDictionary *ci=[NSDictionary dictionaryWithContentsOfFile:
                     [path stringByAppendingPathComponent:@"LCContainerInfo.plist"]];
+                NSString *aid0=SafeString(ci[@"appIdentifier"]);
                 NSDictionary *item=@{@"prefix":[NSString stringWithFormat:@"%@/%@/%@",root[0],dd,name],
-                                     @"path":path};
+                                     @"path":path,@"uuid":name,
+                                     @"appIdentifier":aid0?:@"",
+                                     @"shared":@([dd containsString:@"Shared"])};
                 dataByUUID[name]=item;
-                NSString *aid=SafeString(ci[@"appIdentifier"]);
+                [containers addObject:item];
+                NSString *aid=aid0;
                 if(aid.length){
                     if(!dataByBid[aid])dataByBid[aid]=[NSMutableArray array];
                     [dataByBid[aid] addObject:item];
@@ -4041,7 +4049,9 @@ static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,da
             appDirs=@[@"LiveContainer/Applications",@"LiveContainer/Shared/Applications",@"Shared/Applications"];
         for(NSString *ad in appDirs){
             NSString *dir=[root[1] stringByAppendingPathComponent:ad];
-            for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]?:@[]){
+            NSArray *appNames=[fm contentsOfDirectoryAtPath:dir error:nil];
+            if(!appNames&&[fm fileExistsAtPath:dir])scanReliable=NO; // 读不出≠没有，不确证不排
+            for(NSString *name in appNames?:@[]){
                 if(![name hasSuffix:@".app"])continue;
                 NSString *appPath=[dir stringByAppendingPathComponent:name];
                 NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:
@@ -4050,8 +4060,9 @@ static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,da
                     [appPath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
                 NSString *bid=SafeString(lcInfo[@"LCOrignalBundleIdentifier"])
                     ?:SafeString(info[@"LCOrignalBundleIdentifier"])?:SafeString(info[@"CFBundleIdentifier"]);
-                if(!bid.length)continue;
+                if(!bid.length){ scanReliable=NO; continue; } // 有 .app 读不出标识：整轮不排残留
                 NSString *cfBid=SafeString(info[@"CFBundleIdentifier"]);
+                [installedIds addObject:bid]; if(cfBid.length)[installedIds addObject:cfBid];
                 NSMutableDictionary *entry=byBid[bid];
                 if(!entry){
                     entry=[@{@"bundleId":bid,
@@ -4077,6 +4088,7 @@ static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,da
                         if(SafeString(c[@"uuid"]))[uuids addObject:c[@"uuid"]];
                     }
                 }
+                [referencedUUIDs unionSet:uuids];
                 for(NSString *u in uuids)if(dataByUUID[u])[dataItems addObject:dataByUUID[u]];
                 for(NSDictionary *item in dataItems){
                     if(![entry[@"prefixes"] containsObject:item[@"prefix"]]){
@@ -4090,14 +4102,27 @@ static NSArray *LCUCBackupAppEntries(void){ // [{bundleId,name,prefixes,paths,da
     }
     [order sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){
         return [a[@"name"] localizedCompare:b[@"name"]]; }];
-    return order;
+    if(!installedIds.count)scanReliable=NO; // 一个现存 App 都没扫到：布局/扫描异常，不排
+    NSMutableArray *orphans=[NSMutableArray array];
+    for(NSDictionary *c in containers)
+        if(LCUCBackupIsOrphanDataContainer(c[@"appIdentifier"],c[@"uuid"],
+                installedIds,referencedUUIDs,scanReliable,[c[@"shared"] boolValue]))
+            [orphans addObject:@{@"bundleId":c[@"appIdentifier"],@"prefix":c[@"prefix"]}];
+    return @{@"entries":order,@"orphans":orphans,@"scanReliable":@(scanReliable)};
 }
+static NSArray *LCUCBackupAppEntries(void){ return LCUCBackupScanApps()[@"entries"]; }
 // 当前排除设置解析成核心口径（备份/预扫描共用）；无排除返回 nil
 static NSDictionary *LCUCBackupCurrentExclusions(void){
     NSArray *bids=LCUCExcludedBundleIds();
     // 恒返回非空：核心凭 excl 非空排除插件本体旧签名 dylib 不入包
     NSMutableArray *prefixes=[NSMutableArray array],*apps=[NSMutableArray array];
-    if(bids.count)for(NSDictionary *e in LCUCBackupAppEntries())
+    NSDictionary *scan=LCUCBackupScanApps();
+    // 已删除 App 残留数据容器：并入现有排除判定恒生效（不新增开关）；
+    // 只排确证孤儿，恢复镜像凭 prefixes 保护现有数据不删。
+    NSArray *orphans=scan[@"orphans"]?:@[];
+    for(NSDictionary *o in orphans)
+        if(![prefixes containsObject:o[@"prefix"]])[prefixes addObject:o[@"prefix"]];
+    if(bids.count)for(NSDictionary *e in scan[@"entries"])
         if([bids containsObject:e[@"bundleId"]]){
             [prefixes addObjectsFromArray:e[@"prefixes"]];
             [apps addObject:@{@"bundleId":e[@"bundleId"],@"name":e[@"name"],
@@ -4105,7 +4130,7 @@ static NSDictionary *LCUCBackupCurrentExclusions(void){
         }
     return @{@"cache":@(LCUCExcludeCacheOn()),@"tmp":@(LCUCExcludeTmpOn()),
              @"sidestore":@(LCUCExcludeSideStoreOn()),
-             @"prefixes":prefixes,@"apps":apps};
+             @"prefixes":prefixes,@"apps":apps,@"orphans":orphans};
 }
 static NSString *LCUCExclusionSummary(NSDictionary *manifest){
     NSDictionary *ex=[manifest[@"exclusions"] isKindOfClass:NSDictionary.class]
@@ -4117,6 +4142,9 @@ static NSString *LCUCExclusionSummary(NSDictionary *manifest){
     if([ex[@"sidestore"] boolValue])[parts addObject:@"SideStore"];
     for(NSDictionary *a in [ex[@"apps"] isKindOfClass:NSArray.class]?ex[@"apps"]:@[])
         [parts addObject:a[@"name"]?:a[@"bundleId"]?:@"App"];
+    NSUInteger orphanCount=[ex[@"orphans"] isKindOfClass:NSArray.class]?[ex[@"orphans"] count]:0;
+    if(orphanCount)[parts addObject:[NSString stringWithFormat:
+        LCUC_L(@"已删除 App 残留数据 %lu 项"),(unsigned long)orphanCount]];
     if(!parts.count)return nil;
     return [NSString stringWithFormat:LCUC_L(@"\n该备份排除了：%@（恢复时这些内容保留现状，不会被删）。"),
         [parts componentsJoinedByString:@"、"]];
@@ -5905,9 +5933,12 @@ static void LCUCBackupSubmitBGTask(void){
             NSMutableDictionary *m=[excl mutableCopy];
             m[@"sidestore"]=@(LCUCExcludeSideStoreOn()); excl=m;
         }
-        if(excl)LCUC_LOG(@"backup exclusions cache=%d tmp=%d sidestore=%d apps=%lu prefixes=%lu",
+        if(excl)LCUC_LOG(@"backup exclusions cache=%d tmp=%d sidestore=%d apps=%lu prefixes=%lu orphans=%lu",
             [excl[@"cache"] boolValue],[excl[@"tmp"] boolValue],[excl[@"sidestore"] boolValue],
-            (unsigned long)[excl[@"apps"] count],(unsigned long)[excl[@"prefixes"] count]);
+            (unsigned long)[excl[@"apps"] count],(unsigned long)[excl[@"prefixes"] count],
+            (unsigned long)[excl[@"orphans"] count]);
+        for(NSDictionary *o in [excl[@"orphans"] isKindOfClass:NSArray.class]?excl[@"orphans"]:@[])
+            LCUC_LOG(@"backup orphan excluded %@ (%@)",o[@"prefix"],o[@"bundleId"]);
         unsigned long long needFiles=0,needBytes=0;
         NSMutableDictionary *cats=[NSMutableDictionary dictionary];
         NSMutableSet *seenInodes=[NSMutableSet set];
