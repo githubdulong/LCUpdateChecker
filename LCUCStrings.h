@@ -44,6 +44,7 @@ static inline NSDictionary *LCUCEnTable(void){
         @"  版本映射 %@ %@ 对应已安装 plist %@，判定已是该版，不再提示":@"  Version map %@ %@ matches installed plist %@; already that version, no prompt",
         @"GitHub %@ tag %@ 对应已安装 plist %@（版本映射），判定已是该版，不再提示":@"GitHub %@ tag %@ matches installed plist %@ (version map); already that version, no prompt",
         @"版本映射过滤 %@ 源版本 %@ 对应已安装 plist %@，判定已是该版，不再提示":@"Version-map filter %@ source %@ matches installed plist %@; already that version, no prompt",
+        @"交叉验证过滤 %@ GitHub 最新 %@ 与已装 %@ 一致，源 hash %@ 不再提示":@"Cross-check filter %@ GitHub latest %@ matches installed %@; source hash %@ no longer prompts",
         @"  未更新 %@：%@":@"  Not updated %@: %@",
         @" · %ld 项异常(看诊断)":@" · %ld issue(s) (see Diagnostics)",
         @" · GitHub搜索限额(已节流缓存)":@" · GitHub search rate limit (throttled, cached)",

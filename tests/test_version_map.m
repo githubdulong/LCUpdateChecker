@@ -114,7 +114,9 @@ int main(void){@autoreleasepool{
  CHECK(LCUCVMUpdateDecision(nil,@"1.9",@"2.0",@"20",0,0)==3,"normal lag no evidence undecidable");
  // ---- hash 类判定：同 hash 不提示、换 hash 提示、无映射无法判定 ----
  CHECK(LCUCVMUpdateDecision(he,hash,@"1.0.6",@"6",0,0)==0,"hash same decision none");
- CHECK(LCUCVMUpdateDecision(he,@"a559e7cc16c766d70fa6f715526c0123456789abcdef",@"1.0.6",@"6",0,0)==1,"hash changed decision update");
+ CHECK(LCUCVMUpdateDecision(he,@"a559e7cc16c766d70fa6f715526c0123456789abcdef",@"1.0.6",@"6",1000,2000)==1,"hash changed newer release prompts");
+ CHECK(LCUCVMUpdateDecision(he,@"a559e7cc16c766d70fa6f715526c0123456789abcdef",@"1.0.6",@"6",3000,2000)==2,"hash changed older release baseline no prompt");
+ CHECK(LCUCVMUpdateDecision(he,@"a559e7cc16c766d70fa6f715526c0123456789abcdef",@"1.0.6",@"6",0,0)==3,"hash changed no time evidence undecidable");
  CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.6",@"6",1000,2000)==1,"hash no map newer release prompts");
  CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.9",@"5",3000,2000)==2,"hash no map older release baseline");
  CHECK(LCUCVMUpdateDecision(nil,hash,@"1.0.6",@"6",0,0)==3,"hash no map no time undecidable");
@@ -202,6 +204,25 @@ int main(void){@autoreleasepool{
  CHECK(LCUCVMUpdateDecision(ffb,ffHash,@"1.0.9",@"5",3000,2000)==0,"ff baseline decision none");
  CHECK(LCUCVMSelectLatestEntry(@[])==nil,"empty versions nil");
  CHECK(LCUCVMSelectLatestEntry(nil)==nil,"nil versions nil");
+ // ---- Facet 型回归：已装正式版=GitHub 最新，源旧 hash 不提示 ----
+ NSString *facetHash=@"06df506083e6c19c325e63f5a86cee6836b86a6d";
+ NSDictionary *facetMap=@{@"src":@"b60a95af6e7863d75d34d907f88201d7f5b44da4",@"plist":@"0.4.0",@"build":@"2"};
+ CHECK(LCUCVMHashSuppressedByFormalLatest(facetHash,@"0.4.0",@"v0.4.0"),"facet github equal suppresses source hash");
+ CHECK(LCUCVMHashSuppressedByFormalLatest(facetHash,@"0.4.0",@"0.4.0"),"facet github equal no-v suppresses");
+ CHECK(!LCUCVMHashSuppressedByFormalLatest(facetHash,@"0.4.0",@"v0.4.1"),"github newer does not suppress hash");
+ CHECK(!LCUCVMHashSuppressedByFormalLatest(facetHash,@"0.4.0",@"v0.3.9"),"github lagging does not suppress nightly hash");
+ CHECK(!LCUCVMHashSuppressedByFormalLatest(facetHash,@"0.4.0",nil),"no github evidence no suppress");
+ CHECK(!LCUCVMHashSuppressedByFormalLatest(@"0.4.1",@"0.4.0",@"v0.4.0"),"formal update never suppressed by hash rule");
+ CHECK(LCUCVMUpdateDecision(facetMap,facetHash,@"0.4.0",@"2",3000,2000)==2,"facet old hash older than install baseline");
+ CHECK(LCUCVMUpdateDecision(facetMap,facetHash,@"0.4.0",@"2",0,0)==3,"facet hash no time undecidable not prompt");
+ CHECK(LCUCVMUpdateDecision(facetMap,facetHash,@"0.4.0",@"2",1000,2000)==1,"facet hash genuinely newer prompts");
+ // 列表与徽标同源：hash 更新不被正式版已装误清，正式版达标照常清
+ CHECK(!LCUCVMShouldClearCachedUpdate(@"0.4.0",facetHash),"hash update not cleared by formal installed");
+ CHECK(!LCUCVMShouldClearCachedUpdate(@"1.0.9",ffHash),"ff hash update not cleared by formal");
+ CHECK(LCUCVMShouldClearCachedUpdate(@"1.0.9",@"1.0.9"),"formal reached clears");
+ CHECK(LCUCVMShouldClearCachedUpdate(@"1.1.0",@"1.0.9"),"formal exceeded clears");
+ CHECK(!LCUCVMShouldClearCachedUpdate(@"1.0.8",@"1.0.9"),"formal not reached keeps");
+ CHECK(!LCUCVMShouldClearCachedUpdate(@"0.4.0",nil),"clear nil latest keeps");
  printf("version_map: %d passed, %d failed\n",pass,fail);
  return fail?1:0;
 }}

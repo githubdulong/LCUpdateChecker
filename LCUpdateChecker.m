@@ -37,7 +37,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.27"
+#define LCUC_VERSION @"0.9.28"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -2050,7 +2050,7 @@ static BOOL RevalidateUpdatesAgainstInstalled(NSString *reason,BOOL post){
                 LCUC_LOG(@"revalidate(%@): %@ 源版本 %@ 对应已安装 plist %@（版本映射），清除",reason,up.appName,up.latestVersion,installed);
                 [gUpdates removeObjectForKey:bid]; changed=YES; continue;
             }
-            if(CompareVersions(installed,up.latestVersion)!=NSOrderedAscending){
+            if(LCUCVMShouldClearCachedUpdate(installed,up.latestVersion)){
                 LCUC_LOG(@"revalidate(%@): %@ 已安装 %@ >= 最新 %@，清除",reason,up.appName,installed,up.latestVersion);
                 [gUpdates removeObjectForKey:bid]; changed=YES;
             }else if(![SafeString(up.localVersion) isEqualToString:installed]){
@@ -2221,6 +2221,12 @@ static void CheckUpdatesImpl(BOOL force,NSString *source,void(^done)(void)){
             for(NSDictionary *a in apps)if(BidMatches(bid,a[@"bundleId"])||BidMatches(bid,a[@"cfBundleId"])){inst=a;break;}
             if(inst&&IsVersionMappedSuppressed(bid,up.latestVersion,inst[@"version"],inst[@"build"])){
                 Diag(LCUC_L(@"版本映射过滤 %@ 源版本 %@ 对应已安装 plist %@，判定已是该版，不再提示"),up.appName,up.latestVersion,inst[@"version"]);
+                [found removeObjectForKey:bid]; continue;
+            }
+            // GitHub 交叉验证：最新正式版与已装相等 -> 源内 hash 是旧构建，不提示
+            // （Facet 型：本地 0.4.0、GitHub v0.4.0，ryP0 旧 hash 曾被映射误判更新）
+            if(inst&&LCUCVMHashSuppressedByFormalLatest(up.latestVersion,inst[@"version"],gGitHubLatest[bid])){
+                Diag(LCUC_L(@"交叉验证过滤 %@ GitHub 最新 %@ 与已装 %@ 一致，源 hash %@ 不再提示"),up.appName,gGitHubLatest[bid],inst[@"version"],up.latestVersion);
                 [found removeObjectForKey:bid];
             }
         }
@@ -2247,7 +2253,8 @@ static void CheckUpdatesImpl(BOOL force,NSString *source,void(^done)(void)){
             if(!old||IsAppIgnored(bid)||IsIgnoredVersion(ignoredNow,bid,old.latestVersion))continue;
             { NSDictionary *inst=nil;
               for(NSDictionary *a in apps)if(BidMatches(bid,a[@"bundleId"])||BidMatches(bid,a[@"cfBundleId"])){inst=a;break;}
-              if(inst&&IsVersionMappedSuppressed(bid,old.latestVersion,inst[@"version"],inst[@"build"]))continue; }
+              if(inst&&IsVersionMappedSuppressed(bid,old.latestVersion,inst[@"version"],inst[@"build"]))continue;
+              if(inst&&LCUCVMHashSuppressedByFormalLatest(old.latestVersion,inst[@"version"],gGitHubLatest[bid]))continue; }
             BOOL stillInstalled=NO;
             for(NSString *ib in installedBids)if(BidMatches(bid,ib)){stillInstalled=YES;break;}
             if(apps.count&&!stillInstalled)continue; // 已卸载不清保留
@@ -3087,7 +3094,7 @@ static void RefreshBannerImpl(UIView *banner){
             if(dr.location==NSNotFound)continue;
             NSString *labelVer=[[t substringToIndex:dr.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
             LCUCUpdate *up=gUpdates[key];
-            if(labelVer.length&&up&&CompareVersions(labelVer,up.latestVersion)!=NSOrderedAscending){
+            if(labelVer.length&&up&&LCUCVMShouldClearCachedUpdate(labelVer,up.latestVersion)){
                 LCUC_LOG(@"banner revalidate: %@ 列表版本 %@ >= 最新 %@，清除更新提示",up.appName,labelVer,up.latestVersion);
                 [gUpdates removeObjectForKey:key]; SaveCache(gUpdates);
                 SyncAppBadge();
@@ -3166,7 +3173,7 @@ static void ScanForBadges(void){
                 NSRange dr=[lt rangeOfString:@" - " options:NSBackwardsSearch];
                 NSString *labelVer=dr.location!=NSNotFound?[[lt substringToIndex:dr.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]:nil;
                 LCUCUpdate *up=gUpdates[key];
-                if(labelVer.length&&up&&CompareVersions(labelVer,up.latestVersion)!=NSOrderedAscending){
+                if(labelVer.length&&up&&LCUCVMShouldClearCachedUpdate(labelVer,up.latestVersion)){
                     LCUC_LOG(@"scan revalidate: %@ 列表版本 %@ >= 最新 %@，清除更新提示",up.appName,labelVer,up.latestVersion);
                     [gUpdates removeObjectForKey:key]; SaveCache(gUpdates);
                     SyncAppBadge();
@@ -8498,7 +8505,8 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
         BOOL hasBinding=SanitizeRepo(SafeString(bindings[bid])).length>0;
         NSDictionary *inst=nil;
         for(NSDictionary *a in apps)if(BidMatches(bid,a[@"bundleId"])||BidMatches(bid,a[@"cfBundleId"])){inst=a;break;}
-        BOOL mapped=inst&&IsVersionMappedSuppressed(bid,oldUp.latestVersion,inst[@"version"],inst[@"build"]);
+        BOOL mapped=inst&&(IsVersionMappedSuppressed(bid,oldUp.latestVersion,inst[@"version"],inst[@"build"])||
+            LCUCVMHashSuppressedByFormalLatest(oldUp.latestVersion,inst[@"version"],ghLatest[bid]));
         if(!mapped&&!IsAppIgnored(bid)&&LCUCBGKeepOldUpdate(oldUp.kind,scope,channelOK,hasBinding,stillInstalled,
                                IsIgnoredVersion(ignored,bid,oldUp.latestVersion)))
             merged[bid]=oldUp;
@@ -8506,6 +8514,13 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
     for(NSString *bid in found){
         LCUCUpdate *up=found[bid];
         if(IsAppIgnored(bid)||IsIgnoredVersion(ignored,bid,up.latestVersion))continue;
+        { NSDictionary *inst2=nil;
+          for(NSDictionary *a in apps)if(BidMatches(bid,a[@"bundleId"])||BidMatches(bid,a[@"cfBundleId"])){inst2=a;break;}
+          if(inst2&&LCUCVMHashSuppressedByFormalLatest(up.latestVersion,inst2[@"version"],ghLatest[bid])){
+              LCUC_LOG(@"bg cross-validate suppress %@ github %@ == installed %@, source hash %@ dropped",
+                       up.appName,ghLatest[bid],inst2[@"version"],up.latestVersion);
+              continue;
+          } }
         NSString *sv=srcLatest[bid], *gv=ghLatest[bid];
         if(sv&&gv&&CompareVersions(sv,up.latestVersion)==NSOrderedSame&&
            CompareVersions(gv,up.latestVersion)==NSOrderedSame)

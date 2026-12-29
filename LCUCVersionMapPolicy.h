@@ -221,18 +221,19 @@ static inline NSInteger LCUCVMUpdateDecision(NSDictionary *entry, NSString *srcV
     if (!LCUCVMSafeString(srcVer).length || !LCUCVMSafeString(installedVer).length)
         return 3;
     if (LCUCVMIsHashLikeVersion(srcVer)) {
-        // hash 型只认完全相同：有映射且 hash 变了 -> 有更新；同 hash -> 无；
-        // 无映射无法判定（首轮靠原有大小比较路径提示后下载记录）
+        // hash 型只认完全相同：同 hash -> 无；hash 变了也必须有发布时间
+        // 证据（Facet 型：已装正式版 0.4.0，源内旧 hash 与旧映射不同，
+        // 旧逻辑仅凭「hash 变了」就提示更新到旧构建）。发布时间晚于已装
+        // -> 新构建提示；早于/等于已装 -> 已装更新，记基线不提示；
+        // 无时间证据 -> 无法判定不提示（与无映射 hash 同口径）。
         NSString *recSrc = [entry isKindOfClass:NSDictionary.class]
             ? LCUCVMSafeString(entry[@"src"]) : nil;
         NSString *recPlist = [entry isKindOfClass:NSDictionary.class]
             ? LCUCVMSafeString(entry[@"plist"]) : nil;
         if (recSrc.length && recPlist.length &&
-            LCUCVMCompareVersions(installedVer, recPlist) == NSOrderedSame)
-            return [srcVer caseInsensitiveCompare:recSrc] == NSOrderedSame ? 0 : 1;
-        // 无映射/映射对不上：时间证据判定。hash 发布时间晚于已装 -> 新构建
-        // 提示一次（下载装后记映射，同 hash 不再提示）；早于已装 -> 已装
-        // 更新，记基线不提示（防旧 hash 被误选后重复提示）；无证据不判定。
+            LCUCVMCompareVersions(installedVer, recPlist) == NSOrderedSame &&
+            [srcVer caseInsensitiveCompare:recSrc] == NSOrderedSame)
+            return 0;
         if (installedMtime > 0 && releaseTime > 0) {
             if (installedMtime < releaseTime) return 1;
             if (installedMtime > releaseTime) return 2;
@@ -286,6 +287,33 @@ static inline BOOL LCUCVMDownloadAllowedByMap(NSDictionary *entry, NSString *tar
     if (LCUCVMIsHashLikeVersion(targetVer) || LCUCVMIsHashLikeVersion(recSrc))
         return [targetVer caseInsensitiveCompare:recSrc] != NSOrderedSame;
     return LCUCVMCompareVersions(targetVer, recSrc) == NSOrderedDescending;
+}
+
+// GitHub 正式版交叉验证抑制源 hash：GitHub 最新正式版与已装相等，证明
+// 已装就是最新正式版，源内 hash 条目（多为旧 Actions 构建）不得再提示。
+// GitHub 最新高于已装时不抑制（正式更新走 GitHub 条目本身）；低于已装
+// 也不抑制（GitHub 可能滞后，hash nightly 通道保留）。
+static inline BOOL LCUCVMHashSuppressedByFormalLatest(NSString *hashVer,
+                                                      NSString *installedVer,
+                                                      NSString *formalLatestVer) {
+    if (!LCUCVMIsHashLikeVersion(hashVer)) return NO;
+    if (!LCUCVMSafeString(installedVer).length ||
+        !LCUCVMSafeString(formalLatestVer).length) return NO;
+    if (LCUCVMIsHashLikeVersion(installedVer) ||
+        LCUCVMIsHashLikeVersion(formalLatestVer)) return NO;
+    return LCUCVMCompareVersions(formalLatestVer, installedVer) == NSOrderedSame;
+}
+// 缓存更新是否因已装版本达标而清除：hash 型 latest 与正式版已装不可比，
+// 绝不能因「正式版 > hash」就清掉（旧逻辑列表扫描/复检把 hash 更新清掉、
+// 图标徽标消失，但检测汇总仍报可更新，列表与徽标不一致）。hash 更新的
+// 清除只认映射抑制/忽略/卸载；正式版维持原口径。
+static inline BOOL LCUCVMShouldClearCachedUpdate(NSString *installedVer,
+                                                 NSString *latestVer) {
+    if (!LCUCVMSafeString(installedVer).length ||
+        !LCUCVMSafeString(latestVer).length) return NO;
+    if (LCUCVMIsHashLikeVersion(latestVer) ||
+        LCUCVMIsHashLikeVersion(installedVer)) return NO;
+    return LCUCVMCompareVersions(installedVer, latestVer) != NSOrderedAscending;
 }
 
 // 源 versions 列表选最新条目：AltStore 口径列表按时间新->旧，条目带 date。
