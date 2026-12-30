@@ -1067,6 +1067,7 @@ static inline NSDictionary *LCUCEnTable(void){
         @"连接成功":@"Connection OK",
         @"选择要恢复的备份包":@"Choose a backup to restore",
         @"默认排除缓存、临时文件与 SideStore 本体。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。":@"Cache, temporary files and the SideStore app are excluded by default. Excluded content is kept as-is on restore. Keychain, accounts and settings are never excluded.",
+        @"默认排除缓存与临时文件。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。":@"Cache and temporary files are excluded by default. Excluded content is kept as-is on restore. Keychain, accounts and settings are never excluded.",
         @"仅排除 SideStore 本体，账户与数据保留，避免旧签名":@"Excludes only the SideStore app; account and data are kept, avoiding a stale signature",
         @"\n构成：App 本体 %@ · App 数据 %@ · 缓存/tmp %@ · 其他 %@":@"\nComposition: apps %@ · app data %@ · cache/tmp %@ · other %@",
         @"%llu 个文件 · %@":@"%llu files · %@",

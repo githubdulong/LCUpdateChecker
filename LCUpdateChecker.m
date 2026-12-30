@@ -37,7 +37,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.29"
+#define LCUC_VERSION @"0.9.30"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -4004,6 +4004,18 @@ static BOOL LCUCBackupHasSideStore(void){
     return NO;
 }
 static NSString *LCUCBackupTitle(void){return LCUC_L(LCUCBackupTitleKey(LCUCBackupHasSideStore()));}
+// 宿主是否内嵌 SideStore（二合一）：类已加载或主包内有 SideStore.app/支持框架。
+// 单机版即使残留 SideStore AppGroup 容器也不算内嵌，不显示本体排除项。
+static BOOL LCUCEmbeddedSideStore(void){
+    if(NSClassFromString(@"SideStoreSupport.RefreshHandler"))return YES;
+    NSString *bundle=NSBundle.mainBundle.bundlePath;
+    if(!bundle.length)return NO;
+    NSFileManager *fm=NSFileManager.defaultManager;
+    for(NSString *rel in @[@"SideStore.app",@"Frameworks/SideStoreSupport.framework",
+                            @"PlugIns/SideStore.appex"])
+        if([fm fileExistsAtPath:[bundle stringByAppendingPathComponent:rel]])return YES;
+    return NO;
+}
 
 // ---- 备份排除项：缓存/tmp/SideStore 三开关（默认全开=不全量）+ 按 App 勾选 ----
 // App 映射：本体 Documents/Applications 或 AppGroup LiveContainer[/Shared]/Applications；
@@ -4148,7 +4160,7 @@ static NSDictionary *LCUCBackupCurrentExclusions(void){
                 @"dataConfirmed":e[@"dataConfirmed"]}];
         }
     return @{@"cache":@(LCUCExcludeCacheOn()),@"tmp":@(LCUCExcludeTmpOn()),
-             @"sidestore":@(LCUCExcludeSideStoreOn()),
+             @"sidestore":@(LCUCEmbeddedSideStore()&&LCUCExcludeSideStoreOn()),
              @"prefixes":prefixes,@"apps":apps,@"orphans":orphans};
 }
 static NSString *LCUCExclusionSummary(NSDictionary *manifest){
@@ -5013,7 +5025,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
         ?([NSURL URLWithString:[UD() stringForKey:@"LCUC.webdavURL"]].host?:LCUC_L(@"已配置"))
         :LCUC_L(@"未配置");
     NSUInteger exclCount=(LCUCExcludeCacheOn()?1:0)+(LCUCExcludeTmpOn()?1:0)
-        +(LCUCExcludeSideStoreOn()?1:0)+LCUCExcludedBundleIds().count;
+        +((LCUCEmbeddedSideStore()&&LCUCExcludeSideStoreOn())?1:0)+LCUCExcludedBundleIds().count;
     NSMutableArray *rows=[NSMutableArray arrayWithObjects:
         @{@"pair":@YES,
           @"leftTitle":keepOnly?LCUC_L(@"侧载备份"):LCUC_L(@"立即备份"),
@@ -5074,12 +5086,13 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
           @{@"icon":@"clock",@"color":UIColor.systemGrayColor,@"title":LCUC_L(@"临时文件 tmp"),
             @"detail":LCUC_L(@"tmp 目录"),@"switchOn":@(LCUCExcludeTmpOn()),@"dim":@(keepOnly),
             @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeTmp"];
-                [UD() synchronize]; }},
-          @{@"icon":@"app.badge",@"color":UIColor.systemPurpleColor,@"title":@"SideStore",
-            @"detail":LCUC_L(@"仅排除 SideStore 本体，账户与数据保留，避免旧签名"),
-            @"switchOn":@(LCUCExcludeSideStoreOn()),@"dim":@(keepOnly),
-            @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeSideStore"];
                 [UD() synchronize]; }},nil];
+        if(LCUCEmbeddedSideStore())
+            [rows addObject:@{@"icon":@"app.badge",@"color":UIColor.systemPurpleColor,@"title":@"SideStore",
+              @"detail":LCUC_L(@"仅排除 SideStore 本体，账户与数据保留，避免旧签名"),
+              @"switchOn":@(LCUCExcludeSideStoreOn()),@"dim":@(keepOnly),
+              @"switchAction":^(BOOL on){ [UD() setBool:on forKey:@"LCUC.backupExcludeSideStore"];
+                  [UD() synchronize]; }}];
         NSArray *excluded=LCUCExcludedBundleIds();
         NSMutableArray *appRows=[NSMutableArray array];
         if(!entries){
@@ -5134,7 +5147,9 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
         }
         [sections addObject:@{@"title":LCUC_L(@"排除项"),
             @"desc":keepOnly?LCUC_L(@"保留项已开启，排除项已失效。")
-                :LCUC_L(@"默认排除缓存、临时文件与 SideStore 本体。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。"),
+                :(LCUCEmbeddedSideStore()
+                    ?LCUC_L(@"默认排除缓存、临时文件与 SideStore 本体。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。")
+                    :LCUC_L(@"默认排除缓存与临时文件。被排除内容恢复时保留现状，不会被删。钥匙串、账户与设置永不排除。")),
             @"rows":rows}];
         [sections addObject:@{@"title":LCUC_L(@"按 App 排除（本体+数据）"),@"desc":@"",@"rows":appRows}];
         return sections;
@@ -5950,7 +5965,7 @@ static void LCUCBackupSubmitBGTask(void){
         NSDictionary *excl=[resumeCp[@"excl"] isKindOfClass:NSDictionary.class]&&[resumeCp[@"excl"] count]?resumeCp[@"excl"]:LCUCBackupCurrentExclusions(); // 旧 checkpoint excl 空时用当前口径，保证本体旧签名不入包
         if(excl&&!excl[@"sidestore"]){ // 旧 checkpoint 无 SideStore 开关：补当前口径，防旧签名本体入包
             NSMutableDictionary *m=[excl mutableCopy];
-            m[@"sidestore"]=@(LCUCExcludeSideStoreOn()); excl=m;
+            m[@"sidestore"]=@(LCUCEmbeddedSideStore()&&LCUCExcludeSideStoreOn()); excl=m;
         }
         if(excl)LCUC_LOG(@"backup exclusions cache=%d tmp=%d sidestore=%d apps=%lu prefixes=%lu orphans=%lu",
             [excl[@"cache"] boolValue],[excl[@"tmp"] boolValue],[excl[@"sidestore"] boolValue],
