@@ -223,6 +223,17 @@ int main(void){@autoreleasepool{
  CHECK(LCUCVMShouldClearCachedUpdate(@"1.1.0",@"1.0.9"),"formal exceeded clears");
  CHECK(!LCUCVMShouldClearCachedUpdate(@"1.0.8",@"1.0.9"),"formal not reached keeps");
  CHECK(!LCUCVMShouldClearCachedUpdate(@"0.4.0",nil),"clear nil latest keeps");
+ // Filza 型回归：已装5.0.1、源/GitHub最新3.9，时间证据判定有更新，
+ // 复检不得因 5.0.1>=3.9 清缓存藏角标（2026-12-30 实测日志）
+ CHECK(!LCUCVMShouldClearCachedUpdateForLocal(@"5.0.1",@"3.9",@"5.0.1"),"filza time-evidence update keeps badge");
+ CHECK(!LCUCVMShouldClearCachedUpdateForLocal(@"5.0.1",@"v3.9",@"5.0.1"),"filza v-prefix latest keeps badge");
+ CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"5.0.2",@"3.9",@"5.0.1"),"filza installed changed clears");
+ CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"1.1.0",@"1.1.0",@"1.0.0"),"normal reached clears forlocal");
+ CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"1.2.0",@"1.1.0",@"1.0.0"),"normal exceeded clears forlocal");
+ CHECK(!LCUCVMShouldClearCachedUpdateForLocal(@"1.0.0",@"1.1.0",@"1.0.0"),"normal not reached keeps forlocal");
+ CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"5.0.1",@"5.0.1",@"5.0.1"),"equal latest stale cache clears");
+ CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"5.0.1",@"3.9",nil),"no cached local keeps old rule");
+ CHECK(!LCUCVMShouldClearCachedUpdateForLocal(@"0.4.0",facetHash,@"0.4.0"),"hash keeps forlocal");
  printf("version_map: %d passed, %d failed\n",pass,fail);
  return fail?1:0;
 }}

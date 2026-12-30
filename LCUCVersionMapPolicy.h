@@ -315,6 +315,26 @@ static inline BOOL LCUCVMShouldClearCachedUpdate(NSString *installedVer,
         LCUCVMIsHashLikeVersion(installedVer)) return NO;
     return LCUCVMCompareVersions(installedVer, latestVer) != NSOrderedAscending;
 }
+// Filza 型：源/GitHub 版本号低于包内 plist（如已装 5.0.1、最新 3.9），
+// 检测靠时间证据（已装早于发布时间）判定有更新并写入缓存，缓存的
+// localVersion 就是判定时的已装版本。复检若只比版本号「5.0.1>=3.9」
+// 就清缓存，角标立刻消失、与检测汇总不一致（同 hash 型旧 bug）。
+// 已装仍等于缓存 localVersion 且 latest 严格更低 = 尚未更新，保留；
+// 已装变了（覆盖安装）或 latest 已达已装，维持原清除口径。
+static inline BOOL LCUCVMShouldClearCachedUpdateForLocal(NSString *installedVer,
+                                                         NSString *latestVer,
+                                                         NSString *cachedLocalVer) {
+    if (LCUCVMSafeString(cachedLocalVer).length &&
+        LCUCVMSafeString(installedVer).length &&
+        LCUCVMSafeString(latestVer).length &&
+        !LCUCVMIsHashLikeVersion(installedVer) &&
+        !LCUCVMIsHashLikeVersion(latestVer) &&
+        !LCUCVMIsHashLikeVersion(cachedLocalVer) &&
+        LCUCVMCompareVersions(installedVer, cachedLocalVer) == NSOrderedSame &&
+        LCUCVMCompareVersions(latestVer, installedVer) == NSOrderedAscending)
+        return NO;
+    return LCUCVMShouldClearCachedUpdate(installedVer, latestVer);
+}
 
 // 源 versions 列表选最新条目：AltStore 口径列表按时间新->旧，条目带 date。
 // 旧逻辑对全部条目取 CompareVersions 最大值，正式版与 hash 混排时字典序
