@@ -153,9 +153,6 @@ static NSString *const kEnabled=@"LCUC.enabled", *const kInterval=@"LCUC.interva
  *const kSelfAssetSize=@"LCUC.selfAssetSize", *const kSelfAssetDigest=@"LCUC.selfAssetDigest", *const kBuiltinSources=@"LCUC.builtinSources",
  *const kAnimSelected=@"LCUC.animSelected", *const kAnimSelectedTitle=@"LCUC.animSelectedTitle";
 static NSString *const kKeychainService=@"com.mutu.lcupdatechecker";
-static NSInteger LCUCGridColumns(void); // 应用布局列数 1=原版 2-6，见 LCUCGridLayout.h
-static void LCUCGridSetColumns(NSInteger n);
-static void LCUCGridStart(void);
 static NSString *const kHintRejected=@"LCUC.hintRejected"; // bid->repo，用户解除的自动绑定不自动绑回
 static NSString *const kSourceCovered=@"LCUC.sourceCoveredBids"; // 已由 AltSource 源覆盖的 bid 集合，绑定页标注无需绑定
 static NSString *const kChannelPrefs=@"LCUC.channelPrefs"; // bid->auto/source/github，每 App 渠道选择
@@ -4560,9 +4557,9 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     if(self.cachedItems)return self.cachedItems;
     NSArray *ui;
     switch(TriggerType()){
-        case 0: case 1: ui=@[@1,@2,@32]; break;                 // 多指点按/长按：只有指数
-        case 2: ui=@[@1,@32]; break;                            // 摇一摇：无多余项
-        default: ui=@[@1,@16,@18,@19,@20,@21,@32]; break; // 探头间隔滑杆：最左不探头，1~30 秒
+        case 0: case 1: ui=@[@1,@2]; break;                 // 多指点按/长按：只有指数
+        case 2: ui=@[@1]; break;                            // 摇一摇：无多余项
+        default: ui=@[@1,@16,@18,@19,@20,@21]; break; // 探头间隔滑杆：最左不探头，1~30 秒
     }
     NSMutableArray *diagM=[NSMutableArray arrayWithArray:gSafeMode?@[@22,@24,@100,@101,@102,@103]:@[@22,@100,@101,@102,@103]];
     if(LCUCHiddenOn())[diagM insertObject:@31 atIndex:1];
@@ -4620,7 +4617,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
     c.selectionStyle=UITableViewCellSelectionStyleDefault;
     [[c.contentView viewWithTag:79] setHidden:YES];
     if(item>=0&&item<100){
-        static NSArray *titles; static NSInteger titlesLang=-1; if(!titles||titlesLang!=LCUCLanguage()){titlesLang=LCUCLanguage();titles=@[LCUC_L(@"启用更新检测"),LCUC_L(@"触发方式"),LCUC_L(@"触发指数"),LCUC_L(@"检测间隔"),LCUC_L(@"检测范围"),LCUC_L(@"本地检测（IPA/本地源）"),@"GitHub Token",LCUC_L(@"验证 Token / 额度"),LCUC_L(@"源管理"),LCUC_L(@"GitHub 绑定"),LCUC_L(@"忽略列表"),LCUC_L(@"红点样式"),LCUC_L(@"更新通知"),LCUC_L(@"测试通知"),LCUC_L(@"诊断信息"),LCUC_L(@"立即检测"),LCUC_L(@"宠物形象"),LCUC_L(@"自定义形象地址"),LCUC_L(@"桌面宠物大小"),LCUC_L(@"靠边后透明度"),LCUC_L(@"靠边隐藏延迟"),LCUC_L(@"探头间隔"),LCUC_L(@"检查本体更新"),LCUC_L(@"内置大源聚合"),LCUC_L(@"退出安全模式"),@"",@"",@"",LCUC_L(@"语言"),LCUC_L(@"显示模式"),LCUC_L(@"恢复默认设置"),LCUCBackupTitle(),LCUC_L(@"App 排列方式")];}
+        static NSArray *titles; static NSInteger titlesLang=-1; if(!titles||titlesLang!=LCUCLanguage()){titlesLang=LCUCLanguage();titles=@[LCUC_L(@"启用更新检测"),LCUC_L(@"触发方式"),LCUC_L(@"触发指数"),LCUC_L(@"检测间隔"),LCUC_L(@"检测范围"),LCUC_L(@"本地检测（IPA/本地源）"),@"GitHub Token",LCUC_L(@"验证 Token / 额度"),LCUC_L(@"源管理"),LCUC_L(@"GitHub 绑定"),LCUC_L(@"忽略列表"),LCUC_L(@"红点样式"),LCUC_L(@"更新通知"),LCUC_L(@"测试通知"),LCUC_L(@"诊断信息"),LCUC_L(@"立即检测"),LCUC_L(@"宠物形象"),LCUC_L(@"自定义形象地址"),LCUC_L(@"桌面宠物大小"),LCUC_L(@"靠边后透明度"),LCUC_L(@"靠边隐藏延迟"),LCUC_L(@"探头间隔"),LCUC_L(@"检查本体更新"),LCUC_L(@"内置大源聚合"),LCUC_L(@"退出安全模式"),@"",@"",@"",LCUC_L(@"语言"),LCUC_L(@"显示模式"),LCUC_L(@"恢复默认设置"),LCUCBackupTitle()];}
         c.textLabel.attributedText=nil;
         c.textLabel.text=item<(NSInteger)titles.count?titles[item]:@"";
         if(item==31&&c.textLabel.text.length){ // 隐藏开启后外层备份入口彩色渐变，与调试页一致
@@ -4636,14 +4633,6 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
             [sg setTitleTextAttributes:@{NSFontAttributeName:LCUCFontSegmented()} forState:UIControlStateSelected];
             [sg addTarget:self action:@selector(segmentChanged:) forControlEvents:UIControlEventValueChanged];
             c.accessoryView=sg; c.selectionStyle=UITableViewCellSelectionStyleNone;}
-        if(item==32){UISegmentedControl *sg=([oldAcc isKindOfClass:UISegmentedControl.class]&&[(UISegmentedControl*)oldAcc numberOfSegments]==6)?(UISegmentedControl*)oldAcc:[[UISegmentedControl alloc] initWithItems:@[@"1",@"2",@"3",@"4",@"5",@"6"]];[sg removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
-            sg.selectedSegmentIndex=LCUCGridColumns()-1; sg.tag=32;
-            for(int i=0;i<6;i++)[sg setTitle:[NSString stringWithFormat:@"%d",i+1] forSegmentAtIndex:i];
-            [sg setTitleTextAttributes:@{NSFontAttributeName:LCUCFontSegmented()} forState:UIControlStateNormal];
-            [sg setTitleTextAttributes:@{NSFontAttributeName:LCUCFontSegmented()} forState:UIControlStateSelected];
-            [sg addTarget:self action:@selector(segmentChanged:) forControlEvents:UIControlEventValueChanged];
-            c.accessoryView=sg; c.selectionStyle=UITableViewCellSelectionStyleNone;
-}
         if(item==5){UISwitch *sw=[oldAcc isKindOfClass:UISwitch.class]?(UISwitch*)oldAcc:[UISwitch new];[sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];sw.on=LocalCheckOn();[sw addTarget:self action:@selector(toggleLocal:) forControlEvents:UIControlEventValueChanged];c.accessoryView=sw;}
         if(item==6)c.detailTextLabel.text=[UD() boolForKey:@"LCUC.tokenSet"]?LCUC_L(@"已填写"):LCUC_L(@"未填写"); // 不在 cell 同步读钥匙串（首开慢），填写/清除时维护标记
         if(item==7)c.detailTextLabel.text=LocalizedTokenInfoText(SafeString([UD() objectForKey:kTokenInfo]))?:LCUC_L(@"未验证");
@@ -6586,7 +6575,6 @@ static BOOL LCUCIsZipBackup(NSString *path){
 }
 - (void)segmentChanged:(UISegmentedControl*)sg{
     if(sg.tag==4){LCUCDetectSet(kScope,@(sg.selectedSegmentIndex));LCUCBGSubmitRequest();}
-    else if(sg.tag==32){LCUCGridSetColumns(sg.selectedSegmentIndex+1);}
     else if(sg.tag==11){LCUCDetectSet(kBadgeStyle,@(sg.selectedSegmentIndex));
         [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCUpdatesChanged" object:nil];}
     [UD() synchronize]; [self reload];
@@ -8854,7 +8842,6 @@ static void LCUCInitGuest(void){
             }@catch(NSException *e){ LCUC_LOG(@"guest pet init exception: %@",e); }
         });
 }
-#import "LCUCGridLayout.h"
 static void LCUCInitHost(void){
     // 文件迁移只在宿主真正 Active 后做：旧版 constructor 同步迁移，
     // SideStore 主进程/guest 里也会跑，抢后台刷新预算。
@@ -8876,7 +8863,6 @@ static void LCUCInitHost(void){
         EnsureNotificationDelegate(); // 前台横幅；角标等 LoadCache 后同步，避免先清零
         @try{[LCUCManager.shared installGesture:NO];}@catch(NSException *e){}
         if(!gSafeMode)[LCUCManager.shared startPetClaimTimer]; // 安全模式停认领判定，先保证 LC 能打开
-        if(!gSafeMode)LCUCGridStart(); // 应用布局列数覆盖层（1=原版不挂）
         if(TriggerType()==3&&!LCUCManager.shared.floatBtn){
             __block int _try=0;
             __block void (^_retry)(void);
@@ -9057,7 +9043,6 @@ __attribute__((constructor)) static void LCUCInit(void){
     // 其余仍等 Active 初始化（宿主以外进程在函数内直接跳过）。
     LCUCBGInstallConstructorHooks(guest,sideStore,liveProcess,extension,lcSignal);
     if(decision==LCUCInitInert)return;
-    if(!guest&&!sideStore&&!liveProcess&&!extension)LCUCGridInstallLifecycleHook(); // constructor即装生命周期hook,宿主viewWillAppear同帧挂网格,不等DidBecomeActive
     if(decision==LCUCInitNow){
         if(guest)LCUCInitGuest(); else LCUCInitHost();
         return;
@@ -9067,7 +9052,6 @@ __attribute__((constructor)) static void LCUCInit(void){
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
             if(token){[NSNotificationCenter.defaultCenter removeObserver:token];token=nil;}
             LCUC_LOG(@"init deferred start guest=%d sideStore=%d liveProcess=%d",guest,sideStore,liveProcess);
-            if(!guest&&!sideStore)LCUCGridStart(); // 网格先于全量初始化挂载,杀后台秒加载(同参考插件生命周期挂载)
             if(guest)LCUCInitGuest(); else LCUCInitHost();
         }];
 }
