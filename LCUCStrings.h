@@ -348,7 +348,6 @@ static inline NSDictionary *LCUCEnTable(void){
         @"启用":@"Enable",
         @"启用失败":@"Enable failed",
         @"启用更新检测":@"Enable update checks",
-        @"App 排列方式":@"App arrangement",
         @"原版":@"Original",
         @"共 %lu 个 App":@"%lu apps",
         @"查看更新":@"View update",
