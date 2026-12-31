@@ -136,6 +136,18 @@ static inline BOOL LCUCVersionNumericCore(NSString *s, NSArray **parts, NSString
     if (suffix) *suffix = rest.lowercaseString;
     return YES;
 }
+// 后缀是否为预发布标识：beta/rc 等是版本阶段，正式版出来要重新提醒；
+// terminus 等渠道/变体后缀不是阶段，同一数字核心就是同一版——忽略时存的
+// 是 GitHub 标签 v2.0.4-terminus，源渠道给的却是纯 2.0.4，两边必须对上，
+// 否则忽略了还提示（lara-f2 实测）。
+static inline BOOL LCUCVersionSuffixIsPrerelease(NSString *s) {
+    if (!s.length) return NO;
+    for (NSString *kw in @[@"alpha", @"beta", @"rc", @"preview", @"dev",
+                           @"nightly", @"snapshot", @"canary", @"test",
+                           @"insider", @"early", @"pre"])
+        if ([s hasPrefix:kw]) return YES;
+    return NO;
+}
 static inline BOOL LCUCVersionIgnoreMatches(NSString *ignoredVer, NSString *ver) {
     NSString *a = LCUCVersionIgnoreNorm(ignoredVer), *b = LCUCVersionIgnoreNorm(ver);
     if (!a.length || !b.length) return NO;
@@ -143,7 +155,12 @@ static inline BOOL LCUCVersionIgnoreMatches(NSString *ignoredVer, NSString *ver)
     NSArray *ap = nil, *bp = nil; NSString *as = nil, *bs = nil;
     if (!LCUCVersionNumericCore(a, &ap, &as) || !LCUCVersionNumericCore(b, &bp, &bs))
         return NO; // hash 等非数字版本：只认完全相同，不同 hash 重新提醒
-    if (![as isEqualToString:bs]) return NO;
+    if (![as isEqualToString:bs]) {
+        // 一边纯版本号、一边带非预发布渠道后缀：同一版，忽略生效。
+        BOOL channelOnly = (!as.length && !LCUCVersionSuffixIsPrerelease(bs)) ||
+                           (!bs.length && !LCUCVersionSuffixIsPrerelease(as));
+        if (!channelOnly) return NO;
+    }
     for (NSUInteger i = 0; i < MAX(ap.count, bp.count); i++) {
         NSInteger av = i < ap.count ? [ap[i] integerValue] : 0;
         NSInteger bv = i < bp.count ? [bp[i] integerValue] : 0;

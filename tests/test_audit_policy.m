@@ -88,6 +88,14 @@ int main(void){@autoreleasepool{
        "version ignore prerelease then release reminds");
  CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"1.0-beta"},@"com.x",@"1.0-beta2"),
        "version ignore different prerelease reminds");
+ CHECK(LCUCIsVersionIgnoredIn(@{@"com.x":@"v2.0.4-terminus"},@"com.x",@"2.0.4"),
+       "version ignore channel suffix tag vs plain source version");
+ CHECK(LCUCIsVersionIgnoredIn(@{@"com.x":@"2.0.4"},@"com.x",@"v2.0.4-terminus"),
+       "version ignore plain vs channel suffix tag");
+ CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"v2.0.4-terminus"},@"com.x",@"2.0.5"),
+       "version ignore channel suffix higher core reminds");
+ CHECK(!LCUCIsVersionIgnoredIn(@{@"com.x":@"1.0-rc1"},@"com.x",@"1.0"),
+       "version ignore rc then release reminds");
  CHECK(!LCUCIsVersionIgnoredIn(igHash,@"com.other",@"b60a95af1234567890abcdef1234567890ab44da4"),
        "version ignore other bid not suppressed");
  CHECK(!LCUCIsVersionIgnoredIn(igHash,@"com.facet",nil),"version ignore nil version");

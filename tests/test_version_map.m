@@ -272,6 +272,27 @@ int main(void){@autoreleasepool{
  CHECK(!LCUCVMDownloadAllowedByMap(cbv,@"v1.43.0-test1",@"2.0.11",@"2.0.11"),"low test download not allowed by map");
  CHECK(LCUCVMUpdateDecision(nil,@"3.9.1",@"5.0.1",@"",1000,2000)==1,"filza formal low still prompts after prerelease guard");
  CHECK(LCUCVMUpdateDecision(bv,@"beta-9",@"2.0.11",@"",1000,2000)==0,"beta9 installed no prompt preserved");
+ // 已装越过beta包内版（2.0.12>beta-9的2.0.11）不得再提示降级（2026-12-31实测）
+ CHECK(LCUCVMUpdateDecision(bv,@"beta-9",@"2.0.12",@"",1000,2000)==0,"beta9 surpassed by installed no prompt");
+ CHECK(LCUCVMIsSuppressed(bv,@"beta-9",@"2.0.12",@""),"beta9 surpassed suppressed");
+ CHECK(!LCUCVMIsSuppressed(bv,@"beta-9",@"2.0.10",@""),"beta9 not reached prompts");
+ CHECK(LCUCVMUpdateDecision(bv,@"beta-10",@"2.0.12",@"",1000,2000)==1,"beta10 newer tag still prompts");
+ CHECK(LCUCVMAssetHintSuppresses(@"beta-9",@"2.0.11",@"2.0.12"),"asset hint below installed suppresses");
+ CHECK(LCUCVMAssetHintSuppresses(@"beta-9",@"2.0.11",@"2.0.11"),"asset hint equal suppresses");
+ CHECK(!LCUCVMAssetHintSuppresses(@"beta-9",@"2.0.11",@"2.0.9"),"asset hint above installed prompts");
+ CHECK(!LCUCVMAssetHintSuppresses(@"beta-9",nil,@"2.0.12"),"no asset hint no suppress");
+ CHECK(!LCUCVMAssetHintSuppresses(@"3.9",@"2.0.11",@"2.0.12"),"numeric tag asset hint no suppress");
+ CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"2.0.12",@"beta-9",@"2.0.11"),"beta stale cache clears after surpass");
+ CHECK(!LCUCVMShouldClearCachedUpdateForLocal(@"2.0.11",@"beta-9",@"2.0.11"),"beta cache same installed keeps");
+ CHECK(LCUCVMCompareVersions(@"beta-9",@"2.0.12")==NSOrderedAscending,"short pure tag below numeric");
+ CHECK(!LCUCVMIsHashLikeVersion(@"20261231"),"pure numeric long not hash");
+ CHECK(LCUCVMIsHashLikeVersion(@"b60a95af44da"),"hex hash still hash");
+ CHECK(!LCUCVMIsPrereleaseVersion(@"3.8-terminus"),"channel suffix not prerelease");
+ CHECK(LCUCVMIsPrereleaseVersion(@"3.8-beta1"),"beta suffix prerelease");
+ CHECK(!LCUCVMShouldRecordPendingMap(@"3.2",@"3.1"),"intermediate download no pending map");
+ CHECK(LCUCVMShouldRecordPendingMap(@"3.8",@"5.0.2"),"filza two-system pending map");
+ CHECK(LCUCVMShouldRecordPendingMap(@"beta-10",@"2.0.13"),"pure tag pending map");
+ CHECK(LCUCVMShouldRecordPendingMap(@"3.0",@"3.0"),"exact pending map");
  printf("version_map: %d passed, %d failed\n",pass,fail);
  return fail?1:0;
 }}

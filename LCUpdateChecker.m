@@ -37,7 +37,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.31"
+#define LCUC_VERSION @"0.9.32"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -424,7 +424,7 @@ static NSComparisonResult CompareVersions(NSString *a,NSString *b){ // a vs b，
     // hash 型恒低于正式版（与 LCUCVMCompareVersions 同口径）：旧逻辑 hash
     // 无数字段走字符串比较，ff3aa... 比已装 1.0.9 还高，每轮重复提示；
     // hash 是否真更新走 LowSourceHasUpdate 的映射/时间证据判定。
-    BOOL ha=LCUCVMIsHashLikeVersion(a),hb=LCUCVMIsHashLikeVersion(b);
+    BOOL ha=LCUCVMIsPureTagVersion(a),hb=LCUCVMIsPureTagVersion(b);
     if(ha!=hb)return ha?NSOrderedAscending:NSOrderedDescending;
     NSArray *x=VersionParts(a),*y=VersionParts(b);
     if(!x.count||!y.count)return [SafeStringOr(a,@"") compare:SafeStringOr(b,@"")];
@@ -1114,6 +1114,7 @@ static void CheckSourceMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                 NSError *jerr=nil;
                 NSDictionary *json=[NSJSONSerialization JSONObjectWithData:data options:0 error:&jerr];
                 if(![json isKindOfClass:NSDictionary.class]){Diag(LCUC_L(@"源 %@ 解析失败 HTTP%ld %@"),urlStr,(long)code,jerr.localizedDescription?:LCUC_L(@"非JSON"));NoteCheckFailure(gCheckFailedSourceURLs,urlStr);ProgressStep(LCUC_L(@"源检测"));dispatch_group_leave(group);return;}
+                if(![json[@"apps"] isKindOfClass:NSArray.class]){Diag(LCUC_L(@"源 %@ 响应无 apps 数组，不记成功"),urlStr);NoteCheckFailure(gCheckFailedSourceURLs,urlStr);ProgressStep(LCUC_L(@"源检测"));dispatch_group_leave(group);return;}
                 NSString *srcName=SafeString(json[@"name"])?:url.host;
                 @synchronized(found){ if(!gCheckSucceededSourceURLs)gCheckSucceededSourceURLs=[NSMutableSet set];
                     [gCheckSucceededSourceURLs addObject:urlStr];
@@ -1141,6 +1142,9 @@ static void CheckSourceMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                     if(IsAppIgnored(local[@"bundleId"]))continue; // App 忽略全渠道过滤
                     if(IsIgnoredVersion(ignored,local[@"bundleId"],newVer)){
                         Diag(LCUC_L(@"  忽略 %@ %@（已忽略此版本，不再提醒）"),local[@"name"],newVer);continue;}
+                    { NSString *dlName=[SafeString(latest[@"downloadURL"])?:SafeString(app[@"downloadURL"]) lastPathComponent];
+                      if(LCUCVMAssetHintSuppresses(newVer,LCUCVMAssetVersionHint(dlName?@[dlName]:nil),local[@"version"])){
+                        Diag(LCUC_L(@"  %@ 纯标签 %@ 资产版本不高于已装 %@，不提示"),local[@"name"],newVer,local[@"version"]);continue;} }
                     if(CompareVersions(newVer,local[@"version"])==NSOrderedDescending){
                         if(IsVersionMappedSuppressed(local[@"bundleId"],newVer,local[@"version"],local[@"build"])){
                             Diag(LCUC_L(@"  版本映射 %@ 源内%@ 对应已安装 plist %@，判定已是该版，不再提示"),local[@"name"],newVer,local[@"version"]);continue;}
@@ -1646,11 +1650,14 @@ static void CheckGitHubMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                             Diag(LCUC_L(@"GitHub %@ tag %@ 对应已安装 plist %@（版本映射），判定已是该版，不再提示"),local[@"name"],tag,local[@"version"]);
                         NSMutableArray *ghAssetNames=[NSMutableArray array];
                         for(id a0 in SafeArray(rel[@"assets"])){NSString *an=SafeString(SafeDict(a0)[@"name"]); if(an)[ghAssetNames addObject:an];}
-                        NSString *assetHint=LCUCVMAssetVersionHint(ghAssetNames);
+                        NSDictionary *selAsset=LCUCSelectAsset(SafeArray(rel[@"assets"]),local[@"name"]);
+                        NSString *assetHint=LCUCVMIsPureTagVersion(tag)
+                            ?LCUCVMAssetVersionHint(SafeString(selAsset[@"name"])?@[SafeString(selAsset[@"name"])]:nil):nil;
                         BOOL assetHintUpdate=assetHint&&
                             CompareVersions(assetHint,local[@"version"])==NSOrderedDescending&&
                             !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"]);
                         BOOL ghHasUpdate=tag&&!IsIgnoredVersion(ignored,bid,tag)&&
+                            !LCUCVMAssetHintSuppresses(tag,assetHint,local[@"version"])&&
                             (assetHintUpdate||
                             (CompareVersions(tag,local[@"version"])==NSOrderedDescending
                                 ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])
@@ -1776,6 +1783,7 @@ static void CheckGitHubMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                         Diag(LCUC_L(@"GitHub %@ 高置信自动绑定 %@（评分%ld，领先%ld）"),local[@"name"],top[@"repo"],(long)topScore,(long)(topScore-secondScore));
                         NSString *tag=SafeString(top[@"latestTag"]);
                         BOOL abHasUpdate=tag.length&&!IsIgnoredVersion(ignored,bid,tag)&&
+                            !LCUCVMAssetHintSuppresses(tag,LCUCVMAssetVersionHint([SafeString(top[@"downloadURL"]) lastPathComponent]?@[[SafeString(top[@"downloadURL"]) lastPathComponent]]:nil),local[@"version"])&&
                             (CompareVersions(tag,local[@"version"])==NSOrderedDescending
                                 ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])
                                 : (LCUCVMShouldEnterLowSource(tag,local[@"version"]) &&
@@ -2206,6 +2214,7 @@ static void CheckUpdatesImpl(BOOL force,NSString *source,void(^done)(void)){
     Diag(LCUC_L(@"开始检测 %@ 触发:%@ 范围:%@"),[NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle],
          LocalizedTriggerText(source),@[LCUC_L(@"已安装的源地址"),LCUC_L(@"全网 GitHub"),LCUC_L(@"源+GitHub 双开")][MIN(Scope(),2)]);
     NSArray *apps=InstalledAppsImpl(YES,force); // 手动检测绕过已安装缓存
+    ConfirmPendingVersionMaps(apps); // 装后未复检的 pending 先确认，防同版重复提示
     NSDictionary *ignored=SafeDict(LCUCDetectValue(kIgnored));
     dispatch_group_t group=dispatch_group_create();
     NSMutableDictionary *found=[NSMutableDictionary dictionary];
@@ -2762,7 +2771,8 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
                  ipaVer?:@"(解析失败)",installedVer,self.update.latestVersion);
         if(!self.localSamePath)[NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
         self.noRetry=YES;
-        if(dlDecision==1&&ipaVer.length){
+        if(dlDecision==1&&ipaVer.length&&installedVer.length&&
+           CompareVersions(ipaVer,installedVer)==NSOrderedSame){
             // 实测包内版本不高于已装（如 ryP0 hash 源版本、包内实为已装 1.0.6）：
             // 自动记版本映射 handled，同一源版本/hash 不再提醒（源再发新 hash/
             // 新版本照常提醒）。旧版只取消安装不记录，下一轮检测又冒出来，
@@ -2787,6 +2797,7 @@ static NSString *DownloadPathForUpdate(LCUCUpdate *up){
     for(NSDictionary *a in InstalledAppsImpl(NO,NO))
         if(BidMatches(a[@"bundleId"],self.update.bundleId)||BidMatches(a[@"cfBundleId"],self.update.bundleId)){
             preBuild=a[@"build"];break;}
+    if(LCUCVMShouldRecordPendingMap(self.update.latestVersion,ipaVer))
     RecordVersionMapPending(self.update.bundleId,self.update.latestVersion,ipaVer,
                             SafeString(info[@"CFBundleVersion"]),installedVer,preBuild);
     if(self.queueUpdates.count){ // 队列：先存文件顺序下完，安装阶段再依次交 LC
@@ -3542,7 +3553,7 @@ static NSArray<LCUCUpdate*> *SortedUpdates(void){
             UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"清除全部绑定？")
                 message:LCUC_L(@"旧版可能误绑的仓库会全部清除，候选缓存一并清空，然后重新检测匹配。手动绑定的也会被清。") preferredStyle:UIAlertControllerStyleAlert];
             [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"清除并重新匹配") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a){
-                LCUCDetectRemove(kBindings); LCUCDetectRemove(kCandidates);
+                LCUCDetectRemove(kBindings); LCUCClearCandidatesPreservingIgnored();
                 LCUCDetectRemove(kHintRejected);
                 LCUCDetectRemove(kCachedUpdates); gUpdates=[NSMutableDictionary dictionary]; SyncAppBadge();
                 [NSNotificationCenter.defaultCenter postNotificationName:@"LCUCUpdatesChanged" object:nil];
@@ -4999,6 +5010,8 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
           @"action":^{ LCUC_LOG(@"debug clear caches");
               LCUCClearCandidatesPreservingIgnored(); LCUCDetectRemove(kCachedUpdates);
               LCUCDetectRemove(kVersionMap); LCUCDetectRemove(kVersionMapPending);
+              LCUCDetectRemove(kNotifiedVersions); LCUCDetectRemove(kSourceCovered);
+              LCUCDetectRemove(kSourceCoveredBySource); LCUCDetectRemove(kLastCheck);
               gUpdates=[NSMutableDictionary dictionary];
               @synchronized(NSNumber.class){ gInstalledCache=nil; gInstalledCacheAt=nil; }
               SyncAppBadge(); RefreshAllBanners(); [ws reload]; }},
@@ -8412,6 +8425,8 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
                             srcLatest[local[@"bundleId"]]=newVer;
                     }
                     if(IsIgnoredVersion(ignored,local[@"bundleId"],newVer))continue;
+                    { NSString *dlName=[SafeString(latest[@"downloadURL"])?:SafeString(app[@"downloadURL"]) lastPathComponent];
+                      if(LCUCVMAssetHintSuppresses(newVer,LCUCVMAssetVersionHint(dlName?@[dlName]:nil),local[@"version"]))continue; }
                     if(CompareVersions(newVer,local[@"version"])==NSOrderedDescending){
                         if(IsVersionMappedSuppressed(local[@"bundleId"],newVer,local[@"version"],local[@"build"])){
                             LCUC_LOG(@"bg version map suppressed %@ src %@ installed plist %@",local[@"name"],newVer,local[@"version"]);continue;}
@@ -8470,11 +8485,14 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
                 }
                 NSMutableArray *bgAssetNames=[NSMutableArray array];
                 for(id a0 in SafeArray(rel[@"assets"])){NSString *an=SafeString(SafeDict(a0)[@"name"]); if(an)[bgAssetNames addObject:an];}
-                NSString *bgHint=LCUCVMAssetVersionHint(bgAssetNames);
+                NSDictionary *bgSelAsset=LCUCSelectAsset(SafeArray(rel[@"assets"]),local[@"name"]);
+                NSString *bgHint=LCUCVMIsPureTagVersion(tag)
+                    ?LCUCVMAssetVersionHint(SafeString(bgSelAsset[@"name"])?@[SafeString(bgSelAsset[@"name"])]:nil):nil;
                 BOOL bgHintUpdate=bgHint&&
                     CompareVersions(bgHint,local[@"version"])==NSOrderedDescending&&
                     !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"]);
                 BOOL bgHasUpdate=tag&&!IsIgnoredVersion(ignored,bid,tag)&&
+                    !LCUCVMAssetHintSuppresses(tag,bgHint,local[@"version"])&&
                     (bgHintUpdate||
                     (CompareVersions(tag,local[@"version"])==NSOrderedDescending
                         ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])

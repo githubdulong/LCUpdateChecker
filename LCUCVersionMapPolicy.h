@@ -12,13 +12,14 @@ static inline NSString *LCUCVMSafeString(id v) {
          : ([v isKindOfClass:NSNumber.class] ? [v stringValue] : nil);
 }
 static inline BOOL LCUCVMIsHashLikeVersion(NSString *v);
+static inline BOOL LCUCVMIsPureTagVersion(NSString *v);
 // 核心段数字比较（剥 v 前缀、+build、-预发布后缀只作同核心时预发布更低）。
 static inline NSComparisonResult LCUCVMCompareVersions(NSString *a, NSString *b) {
     // hash 型与正式版本号不可比：hash 恒低于正式版，绝不靠字典序/首段数字
     // 压过正式版（ryP0 混排 v1.0.9 与旧 Actions hash ff3aa...，旧逻辑把
     // ff 选成最新、又判得比已装 1.0.9 高，每轮重复提示）。hash 之间维持
     // 字符串比较仅作同类兜底，选最新靠日期（LCUCVMSelectLatestEntry）。
-    BOOL ha = LCUCVMIsHashLikeVersion(a), hb = LCUCVMIsHashLikeVersion(b);
+    BOOL ha = LCUCVMIsPureTagVersion(a), hb = LCUCVMIsPureTagVersion(b);
     if (ha != hb) return ha ? NSOrderedAscending : NSOrderedDescending;
     NSString *sa = [LCUCVMSafeString(a) stringByTrimmingCharactersInSet:
                     NSCharacterSet.whitespaceCharacterSet] ?: @"";
@@ -92,13 +93,14 @@ static inline BOOL LCUCVMIsHashLikeVersion(NSString *v) {
                    NSCharacterSet.whitespaceCharacterSet] ?: @"";
     if (s.length < 7) return NO;
     if ([s hasPrefix:@"v"] || [s hasPrefix:@"V"]) s = [s substringFromIndex:1];
-    BOOL allHex = YES;
+    BOOL allHex = YES, hasLetter = NO;
     for (NSUInteger i = 0; i < s.length; i++) {
         unichar c = [s characterAtIndex:i];
+        if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) hasLetter = YES;
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
             { allHex = NO; break; }
     }
-    if (allHex) return YES; // 纯 hex 长串必是 hash（数字版本号含点）
+    if (allHex && hasLetter) return YES; // hex 长串必是 hash；纯数字长串是日期/构建号版本，不算 hash
     // 其他非数字开头版本（无法解析数字核心）同样按不可比处理
     unichar c0 = [s characterAtIndex:0];
     return !(c0 >= '0' && c0 <= '9');
@@ -156,6 +158,18 @@ static inline BOOL LCUCVMIsSuppressed(NSDictionary *entry, NSString *srcVer,
                         NSCharacterSet.whitespaceCharacterSet] lowercaseString];
         if (![a isEqualToString:b]) return NO;
     } else if (LCUCVMCompareVersions(srcVer, recSrc) == NSOrderedDescending) return NO;
+    // 纯标签实测映射（beta-9=包内2.0.11）：已装升过映射包内版（2.0.12）
+    // 即已越过该标签，同一标签不得再提示；只认相等会回落时间证据误报
+    // 降级包。数字源体系（iCTRL）维持相等口径，不受影响。
+    if (LCUCVMIsPureTagVersion(srcVer) && !LCUCVMIsHashLikeVersion(srcVer) &&
+        ![entry[@"base"] boolValue] &&
+        [srcVer caseInsensitiveCompare:recSrc] == NSOrderedSame) {
+        NSComparisonResult pc = LCUCVMCompareVersions(installedVer, recPlist);
+        if (pc == NSOrderedDescending) return YES;
+        if (pc == NSOrderedAscending) return NO;
+        NSString *ib0 = LCUCVMSafeString(installedBuild);
+        return !(recBuild.length && ib0.length && ![recBuild isEqualToString:ib0]);
+    }
     if (LCUCVMCompareVersions(installedVer, recPlist) != NSOrderedSame) return NO;
     NSString *ib = LCUCVMSafeString(installedBuild);
     if (recBuild.length && ib.length && ![recBuild isEqualToString:ib]) return NO;
@@ -277,7 +291,7 @@ static inline BOOL LCUCVMIsPrereleaseVersion(NSString *v) {
         }
         if (digit && letter) return YES;
     }
-    return dash.location != NSNotFound;
+    (void)dash; return NO; // 渠道后缀(-terminus/-cn)非预发布，与忽略口径一致
 }
 // 资产文件名版本取证：Cyanide-2.0.11-beta9.ipa -> 2.0.11。纯 beta 标签
 // 无数字核心时靠资产版本判定真更新，不受安装时间/毒基线影响。
@@ -298,6 +312,17 @@ static inline NSString *LCUCVMAssetVersionHint(NSArray *assetNames) {
         }
     }
     return best;
+}
+// 纯标签资产版本已不高于已装（beta-9资产2.0.11、已装2.0.12）：该标签
+// 包就是降级/同版，禁止再回落时间证据提示。无资产取证不抑制（时间/
+// 映射口径不变）；数字标签不走此路（Filza类资产名不可靠时防误杀）。
+static inline BOOL LCUCVMAssetHintSuppresses(NSString *tag, NSString *hint,
+                                             NSString *installedVer) {
+    if (!LCUCVMIsPureTagVersion(tag) || LCUCVMIsHashLikeVersion(tag)) return NO;
+    if (!LCUCVMSafeString(hint).length ||
+        !LCUCVMSafeString(installedVer).length) return NO;
+    if (LCUCVMIsPureTagVersion(hint)) return NO;
+    return LCUCVMCompareVersions(hint, installedVer) != NSOrderedDescending;
 }
 
 // 源版本低于已装版本时的更新判定（Filza 类盲区，正常 App 源滞后防误报）：
@@ -330,9 +355,11 @@ static inline NSInteger LCUCVMUpdateDecision(NSDictionary *entry, NSString *srcV
         NSString *recPlist = [entry isKindOfClass:NSDictionary.class]
             ? LCUCVMSafeString(entry[@"plist"]) : nil;
         if (recSrc.length && recPlist.length && ![entry[@"base"] boolValue] &&
-            LCUCVMCompareVersions(installedVer, recPlist) == NSOrderedSame &&
+            (LCUCVMIsHashLikeVersion(srcVer)
+                ? LCUCVMCompareVersions(installedVer, recPlist) == NSOrderedSame
+                : LCUCVMCompareVersions(installedVer, recPlist) != NSOrderedAscending) &&
             [srcVer caseInsensitiveCompare:recSrc] == NSOrderedSame)
-            return 0;
+            return 0; // 已装达到/越过该纯标签的实测包内版，不再提示
         if (installedMtime > 0 && releaseTime > 0) {
             if (installedMtime < releaseTime) return 1;
             if (installedMtime > releaseTime) return 2;
@@ -395,6 +422,17 @@ static inline BOOL LCUCVMDownloadAllowedByMap(NSDictionary *entry, NSString *tar
     return LCUCVMCompareVersions(targetVer, recSrc) == NSOrderedDescending;
 }
 
+// 下载后是否可记待确认映射：同主版本数字目标、包内低于目标（镜像给中间版
+// 2.1冒充3.0）不得记映射，否则装后确认永久吞真3.0；两套体系（主版本不同/
+// 纯标签/hash）维持记录。包内达到/超过目标正常记。
+static inline BOOL LCUCVMShouldRecordPendingMap(NSString *targetVer, NSString *ipaVer) {
+    if (!LCUCVMSafeString(targetVer).length || !LCUCVMSafeString(ipaVer).length) return NO;
+    if (LCUCVMIsPureTagVersion(targetVer)) return YES;
+    if (LCUCVMSameMajorVersion(targetVer, ipaVer) &&
+        LCUCVMCompareVersions(ipaVer, targetVer) == NSOrderedAscending) return NO;
+    return YES;
+}
+
 // GitHub 正式版交叉验证抑制源 hash：GitHub 最新正式版与已装相等，证明
 // 已装就是最新正式版，源内 hash 条目（多为旧 Actions 构建）不得再提示。
 // GitHub 最新高于已装时不抑制（正式更新走 GitHub 条目本身）；低于已装
@@ -433,6 +471,15 @@ static inline BOOL LCUCVMShouldClearCachedUpdateForLocal(NSString *installedVer,
     if (!LCUCVMIsPureTagVersion(latestVer) && LCUCVMIsPrereleaseVersion(latestVer) &&
         LCUCVMCompareVersions(latestVer, installedVer) == NSOrderedAscending)
         return YES; // 低版本预发布误报缓存直接清，不留角标
+    // 纯标签缓存判定时的已装版已被越过（beta-9缓存时2.0.11、现2.0.12）：
+    // 旧缓存作废清角标；若该标签仍是真更新，下轮检测会重新写入。
+    if (LCUCVMIsPureTagVersion(latestVer) && !LCUCVMIsHashLikeVersion(latestVer) &&
+        LCUCVMSafeString(cachedLocalVer).length &&
+        LCUCVMSafeString(installedVer).length &&
+        !LCUCVMIsPureTagVersion(cachedLocalVer) &&
+        !LCUCVMIsPureTagVersion(installedVer) &&
+        LCUCVMCompareVersions(installedVer, cachedLocalVer) == NSOrderedDescending)
+        return YES;
     if (LCUCVMSafeString(cachedLocalVer).length &&
         LCUCVMSafeString(installedVer).length &&
         LCUCVMSafeString(latestVer).length &&
