@@ -37,7 +37,7 @@
 #include <sys/time.h>
 #include <sys/file.h>
 
-#define LCUC_VERSION @"0.9.30"
+#define LCUC_VERSION @"0.9.31"
 static NSString *const kLCUCRepo=@"githubdulong/LCUpdateChecker";
 
 static BOOL gSafeMode=NO;
@@ -1025,7 +1025,7 @@ static NSTimeInterval ParseReleaseTime(id v){
 // 基线映射：时间证据推定已装当前源版本（未实测包内，base=1 标记，
 // 后续源升版仍须时间证据放行，防源滞后追赶误报降级）
 static void RecordVersionMapBaseline(NSString *bid,NSString *srcVer,NSString *plistVer,NSString *build){
-    if(!bid.length||!LCUCVMShouldRecord(srcVer,plistVer))return;
+    if(!bid.length||!LCUCVMShouldRecordBaseline(srcVer,plistVer))return;
     @synchronized(NSNumber.class){
         NSMutableDictionary *map=[SafeDict(LCUCDetectValue(kVersionMap)) mutableCopy];
         NSDictionary *old=SafeDict(map[bid]);
@@ -1644,26 +1644,28 @@ static void CheckGitHubMode(NSArray *apps,NSDictionary *ignored,NSMutableDiction
                         if(tag&&CompareVersions(tag,local[@"version"])==NSOrderedDescending
                            &&IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"]))
                             Diag(LCUC_L(@"GitHub %@ tag %@ 对应已安装 plist %@（版本映射），判定已是该版，不再提示"),local[@"name"],tag,local[@"version"]);
+                        NSMutableArray *ghAssetNames=[NSMutableArray array];
+                        for(id a0 in SafeArray(rel[@"assets"])){NSString *an=SafeString(SafeDict(a0)[@"name"]); if(an)[ghAssetNames addObject:an];}
+                        NSString *assetHint=LCUCVMAssetVersionHint(ghAssetNames);
+                        BOOL assetHintUpdate=assetHint&&
+                            CompareVersions(assetHint,local[@"version"])==NSOrderedDescending&&
+                            !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"]);
                         BOOL ghHasUpdate=tag&&!IsIgnoredVersion(ignored,bid,tag)&&
+                            (assetHintUpdate||
                             (CompareVersions(tag,local[@"version"])==NSOrderedDescending
                                 ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])
                                 : (LCUCVMShouldEnterLowSource(tag,local[@"version"]) &&
                                    LowSourceHasUpdate(local,tag,ParseReleaseTime(rel[@"published_at"]),
-                                                     @"GitHub",YES)));
+                                                     @"GitHub",YES))));
                         if(ghHasUpdate){
                             LCUCUpdate *up=[LCUCUpdate new];
                             up.bundleId=bid; up.appName=local[@"name"]; up.localVersion=local[@"version"];
                             up.latestVersion=tag; up.kind=1; up.sourceName=[@"GitHub " stringByAppendingString:repo];
                             up.sourceURL=SafeString(rel[@"html_url"])?:[@"https://github.com/" stringByAppendingString:repo];
-                            NSMutableArray *assetNames=[NSMutableArray array]; NSInteger bestAssetScore=-1;
-                            for(id asset0 in SafeArray(rel[@"assets"])){NSDictionary *asset=SafeDict(asset0);
-                                NSString *an2=SafeString(asset[@"name"]); if(an2)[assetNames addObject:an2];
-                                NSString *low=an2.lowercaseString;
-                                if([low hasSuffix:@".ipa"]||[low hasSuffix:@".tipa"]){
-                                    NSInteger as=0;
-                                    if([NormName(an2) containsString:NormName(local[@"name"])])as+=2;
-                                    if([low containsString:@"simulator"])as-=3;
-                                    if(as>bestAssetScore){bestAssetScore=as;up.downloadURL=SafeString(asset[@"browser_download_url"]);}}}
+                            NSMutableArray *assetNames=[NSMutableArray array];
+                            for(id asset0 in SafeArray(rel[@"assets"])){NSString *an2=SafeString(SafeDict(asset0)[@"name"]); if(an2)[assetNames addObject:an2];}
+                            NSDictionary *bestAsset=LCUCSelectAsset(SafeArray(rel[@"assets"]),local[@"name"]);
+                            if(bestAsset)up.downloadURL=SafeString(bestAsset[@"browser_download_url"]);
                             if(!up.downloadURL.length){up.downloadURL=nil;Diag(LCUC_L(@"GitHub %@ Release 无 IPA/TIPA 直装资产（资产:%@），只能看版本，更新需手动处理"),local[@"name"],assetNames.count?[assetNames componentsJoinedByString:@","]:LCUC_L(@"无"));}
                             up.notes=SafeString(rel[@"body"]);
                             @synchronized(found){ LCUCUpdate *old=found[bid];
@@ -1960,8 +1962,10 @@ static void CheckLocalMode(NSArray *apps,NSDictionary *ignored,NSMutableDictiona
 // ---------- 结果缓存 + 通知 ----------
 static void SaveCache(NSDictionary<NSString*,LCUCUpdate*> *updates){
     NSMutableArray *arr=[NSMutableArray array];
+    NSDictionary *ignoredAll=IgnoredVersions();
     for(LCUCUpdate *u in updates.allValues){
-        if(IsAppIgnored(u.bundleId))continue; // App 忽略不进缓存
+        if(IsAppIgnored(u.bundleId))continue;
+        if(IsIgnoredVersion(ignoredAll,u.bundleId,u.latestVersion))continue;
         [arr addObject:@{@"bundleId":u.bundleId?:@"",@"appName":u.appName?:@"",@"localVersion":u.localVersion?:@"",
             @"latestVersion":u.latestVersion?:@"",@"sourceName":u.sourceName?:@"",@"sourceURL":u.sourceURL?:@"",
             @"downloadURL":u.downloadURL?:@"",@"notes":(u.notes.length>4000?[u.notes substringToIndex:4000]:(u.notes?:@"")),
@@ -2931,14 +2935,24 @@ static NSString *LCUCResolveUpdateKey(NSString *bid);
     if(!up){ // badge 可能带 patch 后 cfBundleId，解析回原始 bundleId，
              // 否则忽略写到 cf 键、检测按原始键查，忽略永不生效
         NSString *key=LCUCResolveUpdateKey(bid); if(key){bid=key;up=gUpdates[bid];} }
-    if(!up){ // 角标由共享缓存挂出、gUpdates 尚未加载/被复检清掉时点按无反应:
-             // 回读缓存(已过滤忽略;真清除时缓存同步已清,不会复活)再弹菜单
+    if(!up){ // 回读缓存双向解析原始/cf 键，整表合并防 SaveCache 截断
         NSMutableDictionary *cached=CachedUpdatesFromDefaults(nil);
         up=cached[bid];
-        if(!up){NSString *key=LCUCResolveUpdateKey(bid); if(key){bid=key;up=cached[bid];}}
-        if(up){ if(!gUpdates)gUpdates=[NSMutableDictionary dictionary]; gUpdates[bid]=up; }
+        if(!up)for(NSDictionary *a in InstalledAppsImpl(NO,NO)){
+            if([a[@"bundleId"] isEqualToString:bid]&&cached[a[@"cfBundleId"]]){up=cached[a[@"cfBundleId"]];break;}
+            if([a[@"cfBundleId"] isEqualToString:bid]&&cached[a[@"bundleId"]]){up=cached[a[@"bundleId"]];break;}
+        }
+        if(up){ if(!gUpdates)gUpdates=[NSMutableDictionary dictionary];
+            for(NSString *k in cached)if(!gUpdates[k])gUpdates[k]=cached[k]; }
     }
-    if(!up){LCUC_LOG(@"badge tap: %@ 无更新记录,忽略",bid);return;}
+    if(!up){LCUC_LOG(@"badge tap: %@ 无更新记录,重新检测",bid);
+        UIAlertController *ac=[UIAlertController alertControllerWithTitle:LCUC_L(@"正在重新检测更新…")
+            message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:LCUC_L(@"好") style:UIAlertActionStyleCancel handler:nil]];
+        LCUCApplyAppearance(ac);
+        dispatch_async(dispatch_get_main_queue(),^{[TopVC() presentViewController:ac animated:YES completion:nil];});
+        CheckUpdates(YES,LCUC_L(@"手动"),nil);
+        return;}
     bid=up.bundleId;
     NSString *warn=(VersionJumpSuspicious(up.localVersion,up.latestVersion)&&!up.crossValidated)?LCUC_L(@"\n⚠️ 版本跨度异常，可能误匹配，请核对来源"):(up.crossValidated?LCUC_L(@"\n源与 GitHub 版本一致，已交叉验证"):@"");
     UIAlertController *ac=[UIAlertController alertControllerWithTitle:up.appName
@@ -4984,6 +4998,7 @@ static NSUInteger LCUCBackupSyncPrefs(NSArray *restoredRoots){ // @[根名, 当�
           @"feedback":LCUC_L(@"已清除"),
           @"action":^{ LCUC_LOG(@"debug clear caches");
               LCUCClearCandidatesPreservingIgnored(); LCUCDetectRemove(kCachedUpdates);
+              LCUCDetectRemove(kVersionMap); LCUCDetectRemove(kVersionMapPending);
               gUpdates=[NSMutableDictionary dictionary];
               @synchronized(NSNumber.class){ gInstalledCache=nil; gInstalledCacheAt=nil; }
               SyncAppBadge(); RefreshAllBanners(); [ws reload]; }},
@@ -8453,12 +8468,19 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
                     NSString *old=ghLatest[bid];
                     if(!old||CompareVersions(tag,old)==NSOrderedDescending)ghLatest[bid]=tag;
                 }
+                NSMutableArray *bgAssetNames=[NSMutableArray array];
+                for(id a0 in SafeArray(rel[@"assets"])){NSString *an=SafeString(SafeDict(a0)[@"name"]); if(an)[bgAssetNames addObject:an];}
+                NSString *bgHint=LCUCVMAssetVersionHint(bgAssetNames);
+                BOOL bgHintUpdate=bgHint&&
+                    CompareVersions(bgHint,local[@"version"])==NSOrderedDescending&&
+                    !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"]);
                 BOOL bgHasUpdate=tag&&!IsIgnoredVersion(ignored,bid,tag)&&
+                    (bgHintUpdate||
                     (CompareVersions(tag,local[@"version"])==NSOrderedDescending
                         ? !IsVersionMappedSuppressed(bid,tag,local[@"version"],local[@"build"])
                         : (LCUCVMShouldEnterLowSource(tag,local[@"version"]) &&
                            LowSourceHasUpdate(local,tag,ParseReleaseTime(rel[@"published_at"]),
-                                             @"bg github",NO)));
+                                             @"bg github",NO))));
                 if(bgHasUpdate){
                     LCUCUpdate *up=[LCUCUpdate new];
                     up.bundleId=bid; up.appName=local[@"name"]; up.localVersion=local[@"version"];
@@ -8466,15 +8488,8 @@ static void LCUCBGRunLightCheckImpl(NSString *trigger,NSUInteger gen,void(^done)
                     up.sourceName=[@"GitHub " stringByAppendingString:repo];
                     up.sourceURL=SafeString(rel[@"html_url"])
                         ?:[@"https://github.com/" stringByAppendingString:repo];
-                    NSInteger bestScore=-1;
-                    for(id asset0 in SafeArray(rel[@"assets"])){ NSDictionary *asset=SafeDict(asset0);
-                        NSString *an=SafeString(asset[@"name"]);
-                        NSString *low=an.lowercaseString;
-                        if([low hasSuffix:@".ipa"]||[low hasSuffix:@".tipa"]){
-                            NSInteger sc=0;
-                            if([NormName(an) containsString:NormName(local[@"name"])])sc+=2;
-                            if([low containsString:@"simulator"])sc-=3;
-                            if(sc>bestScore){bestScore=sc;up.downloadURL=SafeString(asset[@"browser_download_url"]);} } }
+                    NSDictionary *bestAsset=LCUCSelectAsset(SafeArray(rel[@"assets"]),local[@"name"]);
+                    if(bestAsset)up.downloadURL=SafeString(bestAsset[@"browser_download_url"]);
                     if(!up.downloadURL.length)up.downloadURL=nil;
                     up.notes=SafeString(rel[@"body"]);
                     @synchronized(found){

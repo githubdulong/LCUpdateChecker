@@ -253,6 +253,44 @@ static inline BOOL LCUCManualLockShouldRetry(NSInteger retry, NSUInteger gen, NS
     return gen == currentGen && retry < 6;
 }
 
+
+// 多 IPA 资产评分：正式包优先，变体/模拟器/调试包降权，名字含 App 名与
+// 版本号加分。通用规则不写死 App（beta-9 三包选 A13-redirect 变体教训）。
+static inline NSInteger LCUCAssetScore(NSString *name, NSString *appName) {
+    NSString *low = [name lowercaseString] ?: @"";
+    if (!([low hasSuffix:@".ipa"] || [low hasSuffix:@".tipa"])) return -1000;
+    NSInteger sc = 0;
+    NSString *norm = [[low componentsSeparatedByCharactersInSet:
+        [NSCharacterSet alphanumericCharacterSet].invertedSet]
+        componentsJoinedByString:@""];
+    NSString *appNorm = [[[(appName ?: @"") lowercaseString]
+        componentsSeparatedByCharactersInSet:
+        [NSCharacterSet alphanumericCharacterSet].invertedSet]
+        componentsJoinedByString:@""];
+    if (appNorm.length && [norm containsString:appNorm]) sc += 4;
+    for (NSString *bad in @[@"redirect", @"simulator", @"debug", @"unsigned",
+                            @"legacy", @"old", @"backup", @"testflight"])
+        if ([low containsString:bad]) sc -= 6;
+    if ([low containsString:@"universal"]) sc += 2;
+    if ([low containsString:@"arm64"]) sc += 1;
+    // 文件名带数字版本号更像正式包
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"[0-9]+\\.[0-9]+" options:0 error:nil];
+    if ([re firstMatchInString:low options:0 range:NSMakeRange(0, low.length)]) sc += 2;
+    return sc;
+}
+static inline NSDictionary *LCUCSelectAsset(NSArray *assets, NSString *appName) {
+    NSDictionary *best = nil; NSInteger bestScore = -1001;
+    for (id a0 in assets ?: @[]) {
+        if (![a0 isKindOfClass:NSDictionary.class]) continue;
+        NSString *name = [a0[@"name"] isKindOfClass:NSString.class] ? a0[@"name"] : @"";
+        NSInteger sc = LCUCAssetScore(name, appName);
+        if (sc <= -1000) continue;
+        if (!best || sc > bestScore) { best = a0; bestScore = sc; }
+    }
+    return best;
+}
+
 // ---- 候选/已绑定 Release 选择同口径 ----
 // 非 draft 中优先非 prerelease 最高 tag，无则 prerelease 最高 tag；
 // requireAsset 时只在带可安装资产（ipa/tipa 优先，其次 zip/deb/dmg）的
@@ -268,20 +306,20 @@ static inline NSDictionary *LCUCSelectRelease(NSArray *releases, BOOL requireAss
         NSString *tag = [r[@"tag_name"] isKindOfClass:NSString.class] ? r[@"tag_name"] : nil;
         if (!tag.length) continue;
         NSString *kind = nil, *dl = nil;
-        for (id a0 in [r[@"assets"] isKindOfClass:NSArray.class] ? r[@"assets"] : @[]) {
-            if (![a0 isKindOfClass:NSDictionary.class]) continue;
-            NSDictionary *a = a0;
-            NSString *name = [a[@"name"] isKindOfClass:NSString.class] ? a[@"name"] : @"";
-            NSString *low = name.lowercaseString;
-            if ([low hasSuffix:@".ipa"] || [low hasSuffix:@".tipa"]) {
-                kind = @"ipa";
-                dl = [a[@"browser_download_url"] isKindOfClass:NSString.class]
-                    ? a[@"browser_download_url"] : nil;
-                break; // 直装资产最优
+        NSDictionary *bestAsset = LCUCSelectAsset(
+            [r[@"assets"] isKindOfClass:NSArray.class] ? r[@"assets"] : @[], nil);
+        if (bestAsset) {
+            kind = @"ipa";
+            dl = [bestAsset[@"browser_download_url"] isKindOfClass:NSString.class]
+                ? bestAsset[@"browser_download_url"] : nil;
+        } else {
+            for (id a0 in [r[@"assets"] isKindOfClass:NSArray.class] ? r[@"assets"] : @[]) {
+                if (![a0 isKindOfClass:NSDictionary.class]) continue;
+                NSString *name = [a0[@"name"] isKindOfClass:NSString.class] ? a0[@"name"] : @"";
+                NSString *low = name.lowercaseString;
+                if ([low hasSuffix:@".zip"] || [low hasSuffix:@".deb"] ||
+                    [low hasSuffix:@".dmg"]) { kind = @"zip"; break; }
             }
-            if (!kind && ([low hasSuffix:@".zip"] || [low hasSuffix:@".deb"] ||
-                          [low hasSuffix:@".dmg"]))
-                kind = @"zip";
         }
         if (requireAsset && !kind) continue;
         BOOL pre = [r[@"prerelease"] isKindOfClass:NSNumber.class] && [r[@"prerelease"] boolValue];
@@ -292,9 +330,24 @@ static inline NSDictionary *LCUCSelectRelease(NSArray *releases, BOOL requireAss
             *slot = r; *kindSlot = kind; *dlSlot = dl;
         }
     }
-    NSDictionary *best = bestStable ?: bestPre;
-    if (kindOut) *kindOut = bestStable ? stableKind : preKind;
-    if (dlOut) *dlOut = bestStable ? stableDL : preDL;
+    // 预发布发布时间晚于正式版且 tag 更高/纯标签时选预发布（beta 真更新
+    // 不被旧正式版压掉）；正式版更新或同日仍正式优先。
+    BOOL pickPre = NO;
+    if (bestPre && !bestStable) pickPre = YES;
+    else if (bestPre && bestStable) {
+        NSString *pd = [bestPre[@"published_at"] isKindOfClass:NSString.class]
+            ? bestPre[@"published_at"] : @"";
+        NSString *sd = [bestStable[@"published_at"] isKindOfClass:NSString.class]
+            ? bestStable[@"published_at"] : @"";
+        if ([pd compare:sd] == NSOrderedDescending &&
+            (LCUCVMIsPureTagVersion(bestPre[@"tag_name"]) ||
+             LCUCVMCompareVersions(bestPre[@"tag_name"], bestStable[@"tag_name"])
+                != NSOrderedAscending))
+            pickPre = YES;
+    }
+    NSDictionary *best = pickPre ? bestPre : (bestStable ?: bestPre);
+    if (kindOut) *kindOut = pickPre ? preKind : (bestStable ? stableKind : preKind);
+    if (dlOut) *dlOut = pickPre ? preDL : (bestStable ? stableDL : preDL);
     return best;
 }
 // zip 等非直装资产不自动绑定出更新（只进待确认手动处理）。

@@ -273,6 +273,23 @@ int main(void){@autoreleasepool{
  CHECK(!LCUCSelfUpdateAutoReplaceAllowed(@"https://github.com/x/y.dylib",@"sha256:xyz"),
        "self bad digest no auto replace");
 
+
+ // 资产选择：正式包胜变体
+ NSDictionary *ba=LCUCSelectAsset(@[
+   @{@"name":@"Cyanide-A13-redirect.ipa",@"browser_download_url":@"u1"},
+   @{@"name":@"Cyanide-2.0.11-beta9.ipa",@"browser_download_url":@"u2"},
+   @{@"name":@"Cyanide-simulator.ipa",@"browser_download_url":@"u3"}],@"Cyanide Terminus");
+ CHECK([ba[@"browser_download_url"] isEqualToString:@"u2"],"asset formal beats redirect");
+ // 预发布更新于正式版选预发布
+ NSArray *mix=@[
+   @{@"tag_name":@"2.0.0",@"prerelease":@NO,@"published_at":@"2026-01-01T00:00:00Z",
+     @"assets":@[@{@"name":@"a-2.0.0.ipa",@"browser_download_url":@"s"}]},
+   @{@"tag_name":@"beta-9",@"prerelease":@YES,@"published_at":@"2026-02-01T00:00:00Z",
+     @"assets":@[@{@"name":@"a-2.0.11-beta9.ipa",@"browser_download_url":@"b"}]}];
+ NSString *k2=nil,*d2=nil;
+ NSDictionary *sel2=LCUCSelectRelease(mix,NO,&k2,&d2);
+ CHECK([sel2[@"tag_name"] isEqualToString:@"beta-9"],"newer prerelease wins");
+ CHECK([d2 isEqualToString:@"b"],"prerelease asset dl");
  printf("audit_policy: %d passed, %d failed\n",pass,fail);
  return fail?1:0;
 }}

@@ -165,6 +165,19 @@ int main(void){@autoreleasepool{
  CHECK(LCUCVMShouldAdvanceBaseline(nil,@"1.5.3",@"1.5.6"),"baseline advance first record");
  CHECK(!LCUCVMShouldAdvanceBaseline(nil,@"1.5.6",@"1.5.6"),"baseline advance equal version rejected");
  CHECK(!LCUCVMShouldAdvanceBaseline(gb,hash,@"1.5.6"),"baseline advance hash rejected");
+ // 纯 beta/nightly/hash 标签不推定记基线，实测映射保留，数字版不变
+ CHECK(!LCUCVMShouldRecordBaseline(@"beta-9",@"2.0.9"),"pure beta baseline not recorded");
+ CHECK(!LCUCVMShouldRecordBaseline(@"nightly",@"2.0.9"),"nightly baseline not recorded");
+ CHECK(!LCUCVMShouldRecordBaseline(hash,@"1.0.6"),"hash baseline not recorded");
+ CHECK(LCUCVMShouldRecord(@"beta-9",@"2.0.11"),"verified beta map still recorded");
+ CHECK(LCUCVMShouldRecordBaseline(@"v1.43.0-test1",@"2.0.9"),"low numeric test baseline unchanged");
+ CHECK(LCUCVMShouldRecordBaseline(@"3.9.1",@"5.0.1"),"filza baseline unchanged");
+ NSDictionary *bb=@{@"src":@"beta-9",@"plist":@"2.0.9",@"build":@"",@"base":@YES};
+ NSDictionary *bv=@{@"src":@"beta-9",@"plist":@"2.0.11",@"build":@""};
+ CHECK(!LCUCVMIsSuppressed(bb,@"beta-9",@"2.0.9",@""),"poisoned beta baseline does not suppress");
+ CHECK(LCUCVMIsSuppressed(bv,@"beta-9",@"2.0.11",@""),"verified beta map suppresses");
+ CHECK(LCUCVMUpdateDecision(bb,@"beta-9",@"2.0.9",@"",1000,2000)==1,"beta baseline ignored time evidence prompts");
+ CHECK(LCUCVMUpdateDecision(bv,@"beta-9",@"2.0.11",@"",1000,2000)==0,"verified beta same no prompt");
 
  // ---- ryP0 混排回归：正式版 v1.0.9 与旧 Actions hash 混排重复提示 ----
  NSString *ffHash=@"ff3aa2a66a032d2e7e26528b16dde3ed03d8a2a9";
@@ -200,8 +213,8 @@ int main(void){@autoreleasepool{
  // 旧 hash 即使被选中：已装晚于其发布时间记基线不提示，同 hash 抑制
  CHECK(LCUCVMUpdateDecision(nil,ffHash,@"1.0.9",@"5",3000,2000)==2,"old ff hash baseline no prompt");
  NSDictionary *ffb=@{@"src":ffHash,@"plist":@"1.0.9",@"build":@"5",@"base":@YES};
- CHECK(LCUCVMIsSuppressed(ffb,ffHash,@"1.0.9",@"5"),"ff baseline suppressed");
- CHECK(LCUCVMUpdateDecision(ffb,ffHash,@"1.0.9",@"5",3000,2000)==0,"ff baseline decision none");
+ CHECK(!LCUCVMIsSuppressed(ffb,ffHash,@"1.0.9",@"5"),"ff baseline not suppress evidence");
+ CHECK(LCUCVMUpdateDecision(ffb,ffHash,@"1.0.9",@"5",3000,2000)==2,"ff baseline ignored installed later no prompt");
  CHECK(LCUCVMSelectLatestEntry(@[])==nil,"empty versions nil");
  CHECK(LCUCVMSelectLatestEntry(nil)==nil,"nil versions nil");
  // ---- Facet 型回归：已装正式版=GitHub 最新，源旧 hash 不提示 ----
@@ -234,6 +247,31 @@ int main(void){@autoreleasepool{
  CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"5.0.1",@"5.0.1",@"5.0.1"),"equal latest stale cache clears");
  CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"5.0.1",@"3.9",nil),"no cached local keeps old rule");
  CHECK(!LCUCVMShouldClearCachedUpdateForLocal(@"0.4.0",facetHash,@"0.4.0"),"hash keeps forlocal");
+
+ // 全量审计矩阵：低版本test不误报、beta资产取证、14App回放基线
+ CHECK(LCUCVMUpdateDecision(nil,@"v1.43.0-test1",@"2.0.9",@"",1000,2000)==0,"low test newer date no prompt");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.9-beta",@"2.0.9",@"",1000,2000)==0,"low beta no prompt");
+ CHECK(LCUCVMUpdateDecision(nil,@"3.9.1",@"5.0.1",@"",1000,2000)==1,"filza formal low time prompts");
+ CHECK([LCUCVMAssetVersionHint(@[@"Cyanide-2.0.11-beta9.ipa",@"x-A13-redirect.ipa"]) isEqualToString:@"2.0.11"],"asset hint beta9");
+ CHECK(LCUCVMAssetVersionHint(@[@"a.zip"])==nil,"asset hint non-ipa nil");
+ CHECK(LCUCVMUpdateDecision(nil,@"beta-9",@"2.0.9",@"",3000,2000)==2,"beta late install time alone baseline");
+ // 14App基线：相等不提示/低同主滞后不提示
+ for(NSString *v in @[@"0.4.8",@"1.0.0",@"1.2.4",@"1.0.19",@"1.0.7",@"1.0.1",@"2.0.9",@"0.1.0",@"2.0.4",@"2.6.2",@"1.1.0",@"2.0.5",@"3.4.0"])
+   CHECK(!LCUCVMShouldEnterLowSource(v,v),"14app equal no low source");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.2.3",@"1.2.4",@"",1000,2000)==4,"gestaltx same-major lag");
+ CHECK(LCUCVMUpdateDecision(nil,@"2.0.0",@"2.0.9",@"",1000,2000)==4,"cyanide source lag same major");
+ // 已装2.0.11+实测beta-9映射后，源低版本test永不提示（2026-12-31实测）
+ NSDictionary *cbv=@{@"src":@"beta-9",@"plist":@"2.0.11",@"build":@""};
+ CHECK(LCUCVMUpdateDecision(cbv,@"v1.43.0-test1",@"2.0.11",@"",1000,2000)==0,"verified beta map low test no prompt");
+ CHECK(LCUCVMUpdateDecision(cbv,@"v1.43.0-test1",@"2.0.11",@"",3000,2000)==0,"verified beta map low test late install no prompt");
+ NSDictionary *cfv=@{@"src":@"2.0.0",@"plist":@"2.0.11",@"build":@""};
+ CHECK(LCUCVMUpdateDecision(cfv,@"v1.43.0-test1",@"2.0.11",@"",1000,2000)==0,"verified formal map low test no prompt");
+ CHECK(LCUCVMUpdateDecision(nil,@"2.0.10-beta",@"2.0.11",@"",1000,2000)==0,"low same-major beta no prompt");
+ CHECK(LCUCVMUpdateDecision(nil,@"1.0rc1",@"2.0.11",@"",1000,2000)==0,"low rc no prompt");
+ CHECK(LCUCVMShouldClearCachedUpdateForLocal(@"2.0.11",@"v1.43.0-test1",@"2.0.11"),"low test stale cache clears badge");
+ CHECK(!LCUCVMDownloadAllowedByMap(cbv,@"v1.43.0-test1",@"2.0.11",@"2.0.11"),"low test download not allowed by map");
+ CHECK(LCUCVMUpdateDecision(nil,@"3.9.1",@"5.0.1",@"",1000,2000)==1,"filza formal low still prompts after prerelease guard");
+ CHECK(LCUCVMUpdateDecision(bv,@"beta-9",@"2.0.11",@"",1000,2000)==0,"beta9 installed no prompt preserved");
  printf("version_map: %d passed, %d failed\n",pass,fail);
  return fail?1:0;
 }}
